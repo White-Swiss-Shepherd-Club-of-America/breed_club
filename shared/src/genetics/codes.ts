@@ -1,5 +1,5 @@
 /** Genotype codes: the pair of letters at one marker, in four bits. 0 is missing. */
-const PAIRS = ["AA", "CC", "GG", "TT", "AC", "AG", "AT", "CG", "CT", "GT", "II", "DD", "DI"];
+export const PAIRS = ["AA", "CC", "GG", "TT", "AC", "AG", "AT", "CG", "CT", "GT", "II", "DD", "DI"];
 const CODES = new Map(PAIRS.map((pair, i) => [pair, i + 1]));
 
 export function encodePair(a: string, b: string): number {

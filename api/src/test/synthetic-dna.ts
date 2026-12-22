@@ -49,7 +49,7 @@ function mix(n: number): number {
 }
 
 /** mulberry32 */
-function random(seed: number): () => number {
+export function random(seed: number): () => number {
   let state = mix(seed);
   return () => {
     state = (state + 0x6d2b79f5) | 0;
@@ -195,6 +195,12 @@ export function syntheticDog(opts: {
     codes,
     haplotypes: [maternal, paternal],
   };
+}
+
+/** The three genotype codes a marker can show: both of one letter, one of each, both of the other. */
+export function markerGenotypes(name: string): number[] {
+  const u = Number(name.slice(3));
+  return Array.from(universe!.genotypes.subarray(u * 3, u * 3 + 3));
 }
 
 const LETTERS = [
