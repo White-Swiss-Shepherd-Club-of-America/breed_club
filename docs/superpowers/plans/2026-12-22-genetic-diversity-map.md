@@ -339,6 +339,7 @@ Call it after an upload (`limit: 5`), at the start of `GET /dogs/:id` and `GET /
 | Sire has no DNA | `no_dna` |
 | Pup and true sire on different chip versions | `consistent` |
 | One of the pair waiting for `rebuildCore` | `pending` |
+| Dog not approved, viewer without `genetics:view_all` | every listed parent `pending`, whatever is on file; the review list still shows a mismatch |
 | `sire_id` updated directly in the database to the true sire | next GET shows `consistent`; review list empty |
 | Mismatch reviewed as `wrong_file`, then the file replaced correctly | outcome cleared; `consistent` |
 | Review outcome recorded | owner sees `outcome` but never `note` or `fits` |

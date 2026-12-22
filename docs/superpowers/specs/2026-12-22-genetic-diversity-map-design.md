@@ -259,6 +259,10 @@ also checks them together, which separates right from wrong more widely.
 4. The owner sees the outcome too. Regular members never see any of this, and neither does the
    listed parent's owner unless they also own the dog. **[call]**
 
+An owner sees results only once the club has approved the dog. Until then its submitter can change the
+listed parents freely, and could try one dog after another to learn which have DNA on file and which
+are related. Admins and `can_view_genetics` holders see a mismatch straight away. **[call]**
+
 It never edits the pedigree and does not block registration. **[call]** Anyone who changes the
 sire or dam does so through the existing audited edit.
 
