@@ -275,6 +275,13 @@ export function MembersPage() {
                       }
                     />
                     <FlagToggle
+                      label="View Genetics"
+                      active={member.can_view_genetics}
+                      onClick={() =>
+                        handleUpdate(member.id, "can_view_genetics", !member.can_view_genetics)
+                      }
+                    />
+                    <FlagToggle
                       label="Verified Breeder"
                       active={member.verified_breeder}
                       onClick={() =>

@@ -123,6 +123,7 @@ describe.skipIf(!hasDb)("PII IDOR guards", () => {
         can_approve_clearances: false,
         can_manage_registry: true,
         can_approve_ads: true,
+        can_view_genetics: true,
         logo_url: "logos/owner.png",
         primary_color: "#123456",
         accent_color: "#654321",
@@ -259,6 +260,36 @@ describe.skipIf(!hasDb)("PII IDOR guards", () => {
     });
   });
 
+  describe("can_view_genetics", () => {
+    const patch = (path: string, clerkUserId: string): Request =>
+      new Request(`http://localhost${path}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${token(clerkUserId)}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ can_view_genetics: true, city: "Elsewhere" }),
+      });
+
+    const stranger = async () => {
+      const [row] = await db.select().from(members).where(eq(members.clerk_user_id, strangerUser));
+      return row;
+    };
+
+    it("cannot be self-granted through the admin member update", async () => {
+      const { id } = await stranger();
+      const res = await app.fetch(patch(`/api/admin/members/${id}`, strangerUser), env);
+      expect(res.status).toBe(403);
+      expect((await stranger()).can_view_genetics).toBe(false);
+    });
+
+    it("cannot be self-granted through the own-profile update", async () => {
+      const res = await app.fetch(patch("/api/members/me", strangerUser), env);
+      expect(res.status).toBe(200);
+      expect((await stranger()).can_view_genetics).toBe(false);
+    });
+  });
+
   describe("GET /api/members/directory", () => {
     const FORBIDDEN_KEYS = [
       "clerk_user_id",
@@ -268,6 +299,7 @@ describe.skipIf(!hasDb)("PII IDOR guards", () => {
       "can_approve_clearances",
       "can_manage_registry",
       "can_approve_ads",
+      "can_view_genetics",
     ];
 
     it("stays public but never ships auth internals", async () => {

@@ -225,6 +225,13 @@
       "when": 1776900001000,
       "tag": "0031_add_skip_fees",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1797973227410,
+      "tag": "0032_eminent_longshot",
+      "breakpoints": true
     }
   ]
 }

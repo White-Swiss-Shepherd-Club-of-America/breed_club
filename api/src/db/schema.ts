@@ -11,7 +11,23 @@ import {
   uniqueIndex,
   index,
   primaryKey,
+  real,
+  customType,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+
+// ─── Column types ───────────────────────────────────────────────────────────
+
+/**
+ * Binary data as a plain Uint8Array. The drivers return a Buffer or "\\x..."
+ * hex text; a Buffer may be a view into a larger pool, so both are copied.
+ */
+const bytea = customType<{ data: Uint8Array; driverData: Buffer | string }>({
+  dataType: () => "bytea",
+  toDriver: (value) => Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+  fromDriver: (value) =>
+    new Uint8Array(typeof value === "string" ? Buffer.from(value.slice(2), "hex") : value),
+});
 
 // ─── Clubs ──────────────────────────────────────────────────────────────────
 
@@ -78,6 +94,7 @@ export const members = pgTable(
     can_approve_clearances: boolean("can_approve_clearances").notNull().default(false),
     can_manage_registry: boolean("can_manage_registry").notNull().default(false),
     can_approve_ads: boolean("can_approve_ads").notNull().default(false),
+    can_view_genetics: boolean("can_view_genetics").notNull().default(false),
     show_in_directory: boolean("show_in_directory").notNull().default(true),
     verified_breeder: boolean("verified_breeder").notNull().default(false),
     logo_url: varchar("logo_url", { length: 500 }),
@@ -997,5 +1014,151 @@ export const dogAuditLogs = pgTable(
     index("idx_dog_audit_dog").on(t.dog_id),
     index("idx_dog_audit_member").on(t.member_id),
     index("idx_dog_audit_created").on(t.club_id, t.created_at),
+  ]
+);
+
+// ─── Genetic Marker Lists ───────────────────────────────────────────────────
+// The markers a lab's chip reads, shared by every dog genotyped on it.
+
+export const geneticMarkerLists = pgTable("genetic_marker_lists", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  lab: varchar("lab", { length: 20 }).notNull(),
+  checksum: varchar("checksum", { length: 64 }).notNull().unique(),
+  marker_count: integer("marker_count").notNull(),
+  chrom_pos: bytea("chrom_pos").notNull(),
+  names: text("names").notNull(),
+  created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// ─── Dog Genotypes ──────────────────────────────────────────────────────────
+
+export const dogGenotypes = pgTable(
+  "dog_genotypes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    dog_id: uuid("dog_id")
+      .notNull()
+      .references(() => dogs.id, { onDelete: "cascade" })
+      .unique(),
+    marker_list_id: uuid("marker_list_id")
+      .notNull()
+      .references(() => geneticMarkerLists.id),
+    genotypes: bytea("genotypes").notNull(), // every marker on marker_list_id
+    genotype_hash: varchar("genotype_hash", { length: 64 }).notNull(),
+    core_list_id: uuid("core_list_id")
+      .notNull()
+      .references(() => geneticMarkerLists.id),
+    core_genotypes: bytea("core_genotypes").notNull(),
+    fingerprint: bytea("fingerprint").notNull(), // taken from core_genotypes
+    original_key: varchar("original_key", { length: 500 }).notNull(),
+    original_hash: varchar("original_hash", { length: 64 }).notNull(),
+    sample_number: varchar("sample_number", { length: 100 }), // null if the file was renamed
+    uploaded_by: uuid("uploaded_by")
+      .notNull()
+      .references(() => members.id),
+    consented_by: uuid("consented_by")
+      .notNull()
+      .references(() => members.id),
+    consented_at: timestamp("consented_at", { withTimezone: true }).notNull(),
+    consent_version: varchar("consent_version", { length: 20 }).notNull(),
+    research_consent: boolean("research_consent").notNull().default(false),
+    created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updated_at: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index("idx_dog_genotypes_core_list").on(t.core_list_id)]
+);
+
+// ─── Genetic Maps ───────────────────────────────────────────────────────────
+
+export const geneticMaps = pgTable(
+  "genetic_maps",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    club_id: uuid("club_id")
+      .notNull()
+      .references(() => clubs.id),
+    checksum: varchar("checksum", { length: 64 }).notNull(),
+    label: varchar("label", { length: 255 }).notNull(),
+    version: varchar("version", { length: 50 }).notNull(),
+    is_preliminary: boolean("is_preliminary").notNull().default(false),
+    is_active: boolean("is_active").notNull().default(false),
+    founder_count: integer("founder_count").notNull(),
+    contents: jsonb("contents").notNull().$type<Record<string, unknown>>(),
+    created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_genetic_maps_club").on(t.club_id),
+    uniqueIndex("idx_genetic_maps_club_active").on(t.club_id).where(sql`${t.is_active}`),
+  ]
+);
+
+// ─── Genetic Map Indexes ────────────────────────────────────────────────────
+// What is needed to place a dog from one marker list on one map.
+
+export const geneticMapIndexes = pgTable(
+  "genetic_map_indexes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    map_id: uuid("map_id")
+      .notNull()
+      .references(() => geneticMaps.id, { onDelete: "cascade" }),
+    marker_list_id: uuid("marker_list_id")
+      .notNull()
+      .references(() => geneticMarkerLists.id, { onDelete: "cascade" }),
+    data: bytea("data").notNull(),
+    created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex("idx_genetic_map_indexes_map_list").on(t.map_id, t.marker_list_id)]
+);
+
+// ─── Dog Genetic Results ────────────────────────────────────────────────────
+
+export const dogGeneticResults = pgTable("dog_genetic_results", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  dog_id: uuid("dog_id")
+    .notNull()
+    .references(() => dogs.id, { onDelete: "cascade" })
+    .unique(),
+  call_rate: real("call_rate").notNull(),
+  heterozygosity: real("heterozygosity").notNull(),
+  froh: real("froh").notNull(),
+  x_heterozygosity: real("x_heterozygosity"), // null without X markers
+  y_call_rate: real("y_call_rate"), // null without Y markers
+  method_version: integer("method_version").notNull(),
+  map_id: uuid("map_id").references(() => geneticMaps.id, { onDelete: "set null" }),
+  x: real("x"),
+  y: real("y"),
+  z: real("z"),
+  created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// ─── Parentage Checks ───────────────────────────────────────────────────────
+
+export const parentageChecks = pgTable(
+  "parentage_checks",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    dog_id: uuid("dog_id")
+      .notNull()
+      .references(() => dogs.id, { onDelete: "cascade" }),
+    parent_id: uuid("parent_id")
+      .notNull()
+      .references(() => dogs.id, { onDelete: "cascade" }),
+    role: varchar("role", { length: 10 }).notNull(), // sire | dam
+    dog_hash: varchar("dog_hash", { length: 64 }).notNull(),
+    parent_hash: varchar("parent_hash", { length: 64 }).notNull(),
+    compared: integer("compared").notNull(),
+    opposite_pct: real("opposite_pct").notNull(),
+    trio_pct: real("trio_pct"), // only when both parents have DNA
+    verdict: varchar("verdict", { length: 20 }).notNull(), // consistent | unclear | mismatch | insufficient
+    outcome: varchar("outcome", { length: 20 }), // wrong_file | wrong_pedigree | unresolved
+    note: text("note"),
+    reviewed_by: uuid("reviewed_by").references(() => members.id),
+    reviewed_at: timestamp("reviewed_at", { withTimezone: true }),
+    created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("idx_parentage_checks_dog_parent_role").on(t.dog_id, t.parent_id, t.role),
+    index("idx_parentage_checks_parent").on(t.parent_id),
   ]
 );
