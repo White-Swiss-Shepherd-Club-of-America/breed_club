@@ -7,9 +7,8 @@ import {
   RESEARCH_CONSENT_TEXT,
   type DnaFileProblem,
 } from "@breed-club/shared/genetics";
-import { ApiRequestError } from "@/lib/api";
 import type { DnaReadRequest, DnaReadResult } from "./dna-reader.worker";
-import { useUploadDna, type DnaWarning } from "./useGenetics";
+import { errorText, useUploadDna, type DnaWarning } from "./useGenetics";
 
 /** The server's limit on the file as chosen. */
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -38,6 +37,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
   const worker = useRef<Worker | null>(null);
   /** The latest file picked, so that a slower earlier one is ignored. */
   const picked = useRef<File | null>(null);
+  const input = useRef<HTMLInputElement>(null);
 
   const stopWorker = () => {
     worker.current?.terminate();
@@ -107,13 +107,14 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
       });
       onUploaded(warnings);
     } catch (error) {
-      setUploadError(
-        error instanceof ApiRequestError
-          ? error.error.message
-          : "The upload failed. Check your connection and try again."
-      );
+      setUploadError(errorText(error, "The upload failed. Check your connection and try again."));
     } finally {
+      // Sent or refused, the DNA is not kept: another try starts from the file.
       upload.reset();
+      picked.current = null;
+      if (input.current) input.current.value = "";
+      setChoice({ state: "none" });
+      setIsThisDog(false);
     }
   };
 
@@ -126,6 +127,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
           Embark raw data file (zip or .tped)
         </label>
         <input
+          ref={input}
           id="dna-file"
           type="file"
           disabled={upload.isPending}

@@ -7,8 +7,8 @@ describe("percentileWording", () => {
   });
 
   it("words the two ends without a percentage", () => {
-    expect(percentileWording(0)).toBe("lower than all the map's founding dogs");
-    expect(percentileWording(100)).toBe("higher than all the map's founding dogs");
+    expect(percentileWording(0)).toBe("as low as or lower than all the map's founding dogs");
+    expect(percentileWording(100)).toBe("as high as or higher than all the map's founding dogs");
   });
 
   it("never rounds a figure inside the range to an end", () => {

@@ -6,7 +6,7 @@
 import { useAuth } from "@clerk/clerk-react";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Figures, ParentVerdict } from "@breed-club/shared/genetics";
-import { api } from "@/lib/api";
+import { api, ApiRequestError } from "@/lib/api";
 
 export type ParentRole = "sire" | "dam";
 export type ReviewOutcome = "wrong_file" | "wrong_pedigree" | "unresolved";
@@ -81,6 +81,14 @@ export interface ParentCheck {
   note: string | null;
 }
 
+/** The server's message, or the fallback: over HTTP/2 a bare failure has none. */
+export const errorText = (error: unknown, fallback: string) =>
+  (error instanceof ApiRequestError && error.error.message) || fallback;
+
+/** So that the tab can tell what is still running for this dog. */
+export const uploadKey = (dogId: string) => ["uploadDna", dogId];
+export const consentKey = (dogId: string) => ["dnaConsent", dogId];
+
 /**
  * Refetches everything that a change to DNA can alter. Mutations wait for it, so
  * their buttons stay busy until the page shows the change.
@@ -108,6 +116,7 @@ export function useUploadDna(dogId: string) {
   const queryClient = useQueryClient();
 
   return useMutation({
+    mutationKey: uploadKey(dogId),
     mutationFn: async (upload: {
       original: File;
       sampleNumber: string | null;
@@ -162,6 +171,7 @@ export function useSetResearchConsent(dogId: string) {
   const queryClient = useQueryClient();
 
   return useMutation({
+    mutationKey: consentKey(dogId),
     mutationFn: async (researchConsent: boolean) => {
       const token = await getToken();
       return api.patch<DogGenetics>(

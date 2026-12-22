@@ -2,10 +2,17 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "@clerk/clerk-react";
+import { useIsMutating } from "@tanstack/react-query";
+import { PERMISSIONS } from "@breed-club/shared";
 import { percentileWording, RESEARCH_CONSENT_TEXT } from "@breed-club/shared/genetics";
-import { api, ApiRequestError } from "@/lib/api";
+import { useCurrentMember } from "@/hooks/useCurrentMember";
+import { useTiers } from "@/hooks/useTiers";
+import { api } from "@/lib/api";
 import { DnaUploadForm, Tick } from "./DnaUploadForm";
 import {
+  consentKey,
+  errorText,
+  uploadKey,
   useDeleteDna,
   useDogGenetics,
   useSetResearchConsent,
@@ -34,22 +41,21 @@ const OUTCOME_WORDS: Record<ReviewOutcome, string> = {
   unresolved: "The club has looked at this and could not settle it",
 };
 
-const errorText = (error: unknown, fallback: string) =>
-  error instanceof ApiRequestError ? error.error.message : fallback;
-
 interface Props {
   dogId: string;
   dogName: string;
   approved: boolean;
-  /** From the last upload. Held by the page, so they outlast a change of tab. */
-  warnings: DnaWarning[];
-  onWarnings: (warnings: DnaWarning[]) => void;
 }
 
-export function GeneticsTab({ dogId, dogName, approved, warnings, onWarnings }: Props) {
+export function GeneticsTab({ dogId, dogName, approved }: Props) {
   const { data, error, refetch } = useDogGenetics(dogId);
   const [replacing, setReplacing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  /** From the last upload. */
+  const [warnings, setWarnings] = useState<DnaWarning[]>([]);
+  const uploading = useIsMutating({ mutationKey: uploadKey(dogId) }) > 0;
+  // The upload form starts from the research choice, so it must not open mid-save.
+  const savingConsent = useIsMutating({ mutationKey: consentKey(dogId) }) > 0;
 
   return (
     <div className="bg-white rounded-xl border border-gray-200 p-4 space-y-5">
@@ -57,10 +63,20 @@ export function GeneticsTab({ dogId, dogName, approved, warnings, onWarnings }: 
         <h2 className="text-lg font-semibold text-gray-900">Genetics</h2>
         {data?.hasDna && data.canManage && (
           <div className="flex gap-2">
-            <button type="button" className={BUTTON} onClick={() => setReplacing(!replacing)}>
+            <button
+              type="button"
+              className={BUTTON}
+              disabled={uploading || savingConsent}
+              onClick={() => setReplacing(!replacing)}
+            >
               {replacing ? "Cancel replace" : "Replace file"}
             </button>
-            <button type="button" className={BUTTON} onClick={() => setConfirmingDelete(true)}>
+            <button
+              type="button"
+              className={BUTTON}
+              disabled={uploading}
+              onClick={() => setConfirmingDelete(true)}
+            >
               Delete
             </button>
           </div>
@@ -75,7 +91,7 @@ export function GeneticsTab({ dogId, dogName, approved, warnings, onWarnings }: 
               {warning.dogName && ` The other dog is ${warning.dogName}.`}
             </p>
           ))}
-          <button type="button" className={BUTTON} onClick={() => onWarnings([])}>
+          <button type="button" className={BUTTON} onClick={() => setWarnings([])}>
             Dismiss
           </button>
         </div>
@@ -98,6 +114,17 @@ export function GeneticsTab({ dogId, dogName, approved, warnings, onWarnings }: 
         </div>
       )}
 
+      {data && error && (
+        <div role="alert" className="space-y-2">
+          <p className="text-sm text-red-700">
+            We couldn't refresh this page, so it may be out of date.
+          </p>
+          <button type="button" className={BUTTON} onClick={() => refetch()}>
+            Try again
+          </button>
+        </div>
+      )}
+
       {data && !data.hasDna && !data.canManage && (
         <p className="text-sm text-gray-600">No DNA on file for this dog.</p>
       )}
@@ -109,13 +136,19 @@ export function GeneticsTab({ dogId, dogName, approved, warnings, onWarnings }: 
           researchConsent={data.researchConsent}
           onUploaded={(uploaded) => {
             setReplacing(false);
-            onWarnings(uploaded);
+            setWarnings(uploaded);
           }}
         />
       )}
 
       {data?.hasDna && (
-        <DnaOnFile data={data} dogId={dogId} dogName={dogName} approved={approved} />
+        <DnaOnFile
+          data={data}
+          dogId={dogId}
+          dogName={dogName}
+          approved={approved}
+          replacing={replacing}
+        />
       )}
 
       {confirmingDelete && (
@@ -126,7 +159,7 @@ export function GeneticsTab({ dogId, dogName, approved, warnings, onWarnings }: 
           onDeleted={() => {
             setConfirmingDelete(false);
             setReplacing(false);
-            onWarnings([]);
+            setWarnings([]);
           }}
         />
       )}
@@ -139,13 +172,18 @@ function DnaOnFile({
   dogId,
   dogName,
   approved,
+  replacing,
 }: {
   data: DogGenetics;
   dogId: string;
   dogName: string;
   approved: boolean;
+  replacing: boolean;
 }) {
   const { figures, percentiles } = data;
+  const { member } = useCurrentMember();
+  const { hasMinLevel } = useTiers();
+  const mayOpenMap = hasMinLevel(member, PERMISSIONS["research:access"].minLevel);
 
   return (
     <div className="space-y-5">
@@ -168,7 +206,7 @@ function DnaOnFile({
               label="Inbreeding (from DNA)"
               value={figures.froh}
               percentile={percentiles?.froh}
-              meaning="How much of the DNA came out the same from both parents in long unbroken stretches, a sign of ancestors on both sides of the family."
+              meaning="How much of the DNA came out the same from both parents in long unbroken stretches, a sign that the sire and dam share ancestors."
             />
             <Figure
               label="Variation"
@@ -183,12 +221,16 @@ function DnaOnFile({
         </div>
       )}
 
-      {data.parents.length > 0 && <Parents parents={data.parents} approved={approved} />}
+      {data.parents.length > 0 && (
+        <Parents parents={data.parents} approved={approved} canManage={data.canManage} />
+      )}
 
       {data.placement ? (
-        <Link to={`/genetic-map?dog=${dogId}`} className={`${BUTTON} inline-block`}>
-          See {dogName} on the map
-        </Link>
+        mayOpenMap && (
+          <Link to={`/genetic-map?dog=${dogId}`} className={`${BUTTON} inline-block`}>
+            See {dogName} on the map
+          </Link>
+        )
       ) : (
         <p className="text-sm text-gray-600">
           {approved
@@ -197,7 +239,7 @@ function DnaOnFile({
         </p>
       )}
 
-      {data.canManage && <Manage data={data} dogId={dogId} />}
+      {data.canManage && <Manage data={data} dogId={dogId} replacing={replacing} />}
     </div>
   );
 }
@@ -227,7 +269,15 @@ function Figure({
   );
 }
 
-function Parents({ parents, approved }: { parents: ParentStatus[]; approved: boolean }) {
+function Parents({
+  parents,
+  approved,
+  canManage,
+}: {
+  parents: ParentStatus[];
+  approved: boolean;
+  canManage: boolean;
+}) {
   return (
     <div>
       <h3 className="text-sm font-semibold text-gray-900 mb-2">Listed parents</h3>
@@ -239,7 +289,11 @@ function Parents({ parents, approved }: { parents: ParentStatus[]; approved: boo
             </span>
             <p>
               {status === "mismatch"
-                ? `This dog's DNA does not fit its listed ${role}, ${parentName}. A mixed-up file is a common cause. Check the sample number against your Embark account and replace the file if it is wrong. If the file is right, contact the club.`
+                ? `This dog's DNA does not fit its listed ${role}, ${parentName}. A mixed-up file is a common cause. ${
+                    canManage
+                      ? "Check the sample number against your Embark account and replace the file if it is wrong. If the file is right, contact the club."
+                      : "The dog's owner sees this too."
+                  }`
                 : STATUS_WORDS[status]}
             </p>
             {outcome && <p>{OUTCOME_WORDS[outcome]}</p>}
@@ -256,7 +310,15 @@ function Parents({ parents, approved }: { parents: ParentStatus[]; approved: boo
 }
 
 /** The research choice and the download, for whoever may manage the DNA. */
-function Manage({ data, dogId }: { data: DogGenetics; dogId: string }) {
+function Manage({
+  data,
+  dogId,
+  replacing,
+}: {
+  data: DogGenetics;
+  dogId: string;
+  replacing: boolean;
+}) {
   const { getToken } = useAuth();
   const consent = useSetResearchConsent(dogId);
   const [downloading, setDownloading] = useState(false);
@@ -286,17 +348,22 @@ function Manage({ data, dogId }: { data: DogGenetics; dogId: string }) {
 
   return (
     <div className="border-t border-gray-200 pt-4 space-y-3">
-      <Tick
-        checked={consent.isPending ? consent.variables : data.researchConsent}
-        // Not disabled while saving, which would drop the keyboard focus.
-        onChange={(checked) => !consent.isPending && consent.mutate(checked)}
-      >
-        {RESEARCH_CONSENT_TEXT}
-      </Tick>
-      {consent.isError && (
-        <p role="alert" className="text-sm text-red-700">
-          {errorText(consent.error, "Your choice was not saved. Try again.")}
-        </p>
+      {/* The upload form has its own box while replacing: never show two. */}
+      {!replacing && (
+        <>
+          <Tick
+            checked={consent.isPending ? consent.variables : data.researchConsent}
+            // Not disabled while saving, which would drop the keyboard focus.
+            onChange={(checked) => !consent.isPending && consent.mutate(checked)}
+          >
+            {RESEARCH_CONSENT_TEXT}
+          </Tick>
+          {consent.isError && (
+            <p role="alert" className="text-sm text-red-700">
+              {errorText(consent.error, "Your choice was not saved. Try again.")}
+            </p>
+          )}
+        </>
       )}
       <button type="button" className={BUTTON} onClick={download} disabled={downloading}>
         {downloading ? "Downloading…" : "Download file"}
@@ -329,7 +396,10 @@ function DeleteDnaDialog({
   return (
     <dialog
       ref={dialog}
-      onClose={onClose}
+      // No way out while deleting, or the outcome would be lost. A browser may let a
+      // second Escape past onCancel, so a dialog that closed anyway is reopened.
+      onCancel={(e) => remove.isPending && e.preventDefault()}
+      onClose={() => (remove.isPending ? dialog.current?.showModal() : onClose())}
       aria-labelledby="delete-dna-title"
       className="m-auto w-[calc(100%-2rem)] max-w-md rounded-lg p-6 space-y-4 backdrop:bg-black/50"
     >
@@ -347,7 +417,12 @@ function DeleteDnaDialog({
         </p>
       )}
       <div className="flex gap-3 justify-end">
-        <button type="button" className={BUTTON} onClick={() => dialog.current?.close()}>
+        <button
+          type="button"
+          className={BUTTON}
+          disabled={remove.isPending}
+          onClick={() => dialog.current?.close()}
+        >
           Cancel
         </button>
         <button

@@ -4,8 +4,9 @@ import type { DnaFileError } from "./embark.js";
 /** Where a figure stands among the dogs a map was built from, from percentileOf(). */
 export function percentileWording(percentile: number): string {
   const founders = "the map's founding dogs";
-  if (percentile <= 0) return `lower than all ${founders}`;
-  if (percentile >= 100) return `higher than all ${founders}`;
+  // 0 and 100 include a tie with the lowest or highest, the founding dogs' own included.
+  if (percentile <= 0) return `as low as or lower than all ${founders}`;
+  if (percentile >= 100) return `as high as or higher than all ${founders}`;
   const whole = Math.min(99, Math.max(1, Math.round(percentile)));
   return `higher than ${whole}% of ${founders}`;
 }

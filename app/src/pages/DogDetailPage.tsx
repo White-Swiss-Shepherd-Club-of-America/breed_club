@@ -20,7 +20,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { ratingToHex, ratingBgClass, effectiveScore, scoreToColor, RATING_COLORS, formatAge } from "@/lib/health-colors";
 import { formatDate } from "@/lib/utils";
-import type { DnaWarning } from "@/features/genetics/useGenetics";
 import type { Dog, DogMicrochip, DogAuditLog, DogRegistration, DogHealthClearance, Contact, HealthRating, BreedingStatus, HealthCondition } from "@breed-club/shared";
 
 const API_BASE = import.meta.env.VITE_API_URL || "/api";
@@ -1746,7 +1745,8 @@ export function DogDetailPage() {
   const [showEditOwnerModal, setShowEditOwnerModal] = useState(false);
   const [showDeleteDogModal, setShowDeleteDogModal] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
-  const [dnaWarnings, setDnaWarnings] = useState<{ dogId: string; list: DnaWarning[] }>();
+  /** The dog whose Genetics tab has been opened; that tab then stays mounted. */
+  const [geneticsDogId, setGeneticsDogId] = useState<string>();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const adminUpdateMutation = useAdminUpdateDog();
   const recalcMutation = useRecalculateHealthRating();
@@ -2016,7 +2016,10 @@ export function DogDetailPage() {
         ].map((tab) => (
           <button
             key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => {
+              setActiveTab(tab.id);
+              if (tab.id === "genetics") setGeneticsDogId(dog.id);
+            }}
             className={`px-4 py-2 text-sm font-medium whitespace-nowrap transition focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-gray-900 ${
               activeTab === tab.id
                 ? "border-b-2 border-gray-900 text-gray-900"
@@ -2056,23 +2059,24 @@ export function DogDetailPage() {
           <p className="text-gray-500 text-sm">Progeny is available after the dog is approved.</p>
         </div>
       )}
-      {activeTab === "genetics" && data.canViewGenetics && (
-        <Suspense
-          fallback={
-            <div className="flex justify-center py-8" role="status" aria-label="Loading">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900" />
-            </div>
-          }
-        >
-          <GeneticsTab
-            key={dog.id}
-            dogId={dog.id}
-            dogName={dog.registered_name}
-            approved={dog.status === "approved"}
-            warnings={dnaWarnings?.dogId === dog.id ? dnaWarnings.list : []}
-            onWarnings={(list) => setDnaWarnings({ dogId: dog.id, list })}
-          />
-        </Suspense>
+      {/* Hidden, not removed, so that an upload and its outcome outlast a change of tab. */}
+      {data.canViewGenetics && (activeTab === "genetics" || geneticsDogId === dog.id) && (
+        <div hidden={activeTab !== "genetics"}>
+          <Suspense
+            fallback={
+              <div className="flex justify-center py-8" role="status" aria-label="Loading">
+                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900" />
+              </div>
+            }
+          >
+            <GeneticsTab
+              key={dog.id}
+              dogId={dog.id}
+              dogName={dog.registered_name}
+              approved={dog.status === "approved"}
+            />
+          </Suspense>
+        </div>
       )}
       {activeTab === "history" && canEdit && id && (
         <EditHistoryTab dogId={id} />
