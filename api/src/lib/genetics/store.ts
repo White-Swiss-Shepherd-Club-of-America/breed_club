@@ -1,5 +1,5 @@
 /** Stored DNA: the core marker list, core genotypes and removal. */
-import { and, asc, eq, inArray, ne, or } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
   computeFigures,
   decodeChromPos,
@@ -42,6 +42,18 @@ export async function loadLocations(db: Database, listId: string): Promise<CoreL
     .from(geneticMarkerLists)
     .where(eq(geneticMarkerLists.id, listId));
   return { id: listId, ...decodeChromPos(list.chrom_pos) };
+}
+
+/** Only a list's chromosomes: the first byte per marker of chrom_pos, a fifth of it. */
+export async function loadChromosomes(db: Database, listId: string): Promise<Uint8Array> {
+  const { chrom_pos, marker_count } = geneticMarkerLists;
+  const [list] = await db
+    .select({
+      chrom: sql`substring(${chrom_pos} from 1 for ${marker_count})`.mapWith(chrom_pos),
+    })
+    .from(geneticMarkerLists)
+    .where(eq(geneticMarkerLists.id, listId));
+  return list.chrom;
 }
 
 /**

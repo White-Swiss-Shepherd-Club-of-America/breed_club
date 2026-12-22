@@ -4,6 +4,8 @@
  * - GET    /marker-lists/:checksum — does the server have this marker list?
  * - POST   /dogs/:id/dna           — upload or replace (owner, admin)
  * - GET    /dogs/:id               — status and figures (owner, genetics:view_all)
+ * - GET    /map?dog=               — the diversity map's points (research:access)
+ * - GET    /compare?a=&b=          — how alike two dogs are (owner of both, genetics:view_all)
  * - PATCH  /dogs/:id/consent       — change the research choice (owner, admin)
  * - GET    /dogs/:id/original      — download the file (owner, admin)
  * - DELETE /dogs/:id               — remove the DNA (owner, admin)
@@ -13,16 +15,26 @@
  *
  * To anyone without the access a route needs, a dog looks like one that does not
  * exist. Access is checked before the request body or any DNA table is read.
+ *
+ * On the map, a dog the viewer may not see is a bare point: no name, id or anything
+ * else that tells it from the others, in an order that changes with every request.
  */
 import { Hono, type Context } from "hono";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AuthContext } from "@breed-club/shared";
+import { compareDogs, percentileOf } from "@breed-club/shared/genetics";
 import type { Env } from "../lib/types.js";
 import type { Database } from "../db/client.js";
 import { requireLevel, requirePermission } from "../middleware/rbac.js";
-import { dogGeneticResults, dogGenotypes, dogs, geneticMarkerLists } from "../db/schema.js";
-import { badRequest, notFound } from "../lib/errors.js";
+import {
+  dogGeneticResults,
+  dogGenotypes,
+  dogs,
+  geneticMaps,
+  geneticMarkerLists,
+} from "../db/schema.js";
+import { ApiError, badRequest, notFound } from "../lib/errors.js";
 import { logDnaEvent, type AuditChange, type DnaAction } from "../lib/audit.js";
 import {
   canManageDogGenetics,
@@ -31,7 +43,8 @@ import {
 } from "../lib/genetics/access.js";
 import { checkUpload } from "../lib/genetics/check-upload.js";
 import { storeUpload } from "../lib/genetics/upload.js";
-import { deleteDogDna } from "../lib/genetics/store.js";
+import { deleteDogDna, loadChromosomes, loadGenotype } from "../lib/genetics/store.js";
+import { shuffle } from "../lib/genetics/shuffle.js";
 import {
   findFits,
   getParentStatuses,
@@ -61,6 +74,18 @@ const reviewSchema = z.object({
 });
 /** Dogs whose parents one request may compare, to stay within the CPU budget. */
 const CHECKS_PER_REQUEST = 5;
+/** The founders a map needs before it is more than preliminary practice. */
+const MAP_TARGET = 30;
+
+/** A dot on the map. `id` and `name` only for a dog the viewer may see. */
+type MapPoint = {
+  x: number;
+  y: number;
+  z: number;
+  kind: "focus" | "mine" | "other";
+  id?: string;
+  name?: string;
+};
 
 const geneticsRoutes = new Hono<{
   Bindings: Env;
@@ -81,6 +106,31 @@ async function dogFor(c: AppContext, allowed: typeof canViewDogGenetics) {
   if (!dog || !allowed(auth, dog)) throw notFound("Dog");
   return { auth, dog };
 }
+
+/** The club's active map. */
+const isActiveMap = (c: AppContext) =>
+  and(eq(geneticMaps.club_id, c.get("clubId")), eq(geneticMaps.is_active, true));
+
+/** One part of a map file, without reading the rest of it. */
+const fromMapFile = <T>(path: string) => sql<T>`${geneticMaps.contents} #> ${path}::text[]`;
+
+/** Where a dog is on this map, if it is on it. A position from another map does not count. */
+function positionOn(
+  map: { id: string } | undefined,
+  dog: { mapId: string | null; x: number | null; y: number | null; z: number | null }
+) {
+  const { mapId, x, y, z } = dog;
+  if (!map || mapId !== map.id || x === null || y === null || z === null) return null;
+  return { x, y, z };
+}
+
+/** Where a dog is stored, as positionOn reads it. */
+const storedPosition = {
+  mapId: dogGeneticResults.map_id,
+  x: dogGeneticResults.x,
+  y: dogGeneticResults.y,
+  z: dogGeneticResults.z,
+};
 
 /** Brings parent checks up to date. A failure never fails the request. */
 const checkParents = (c: AppContext, dogId?: string) =>
@@ -105,6 +155,8 @@ async function view(c: AppContext, dogId: string, canManage: boolean) {
       sampleNumber: dogGenotypes.sample_number,
       uploadedAt: dogGenotypes.consented_at,
       researchConsent: dogGenotypes.research_consent,
+      status: dogs.status,
+      position: storedPosition,
       lab: geneticMarkerLists.lab,
       markerCount: geneticMarkerLists.marker_count,
       figures: {
@@ -118,7 +170,24 @@ async function view(c: AppContext, dogId: string, canManage: boolean) {
     .from(dogGenotypes)
     .innerJoin(geneticMarkerLists, eq(geneticMarkerLists.id, dogGenotypes.marker_list_id))
     .innerJoin(dogGeneticResults, eq(dogGeneticResults.dog_id, dogGenotypes.dog_id))
+    .innerJoin(dogs, eq(dogs.id, dogGenotypes.dog_id))
     .where(eq(dogGenotypes.dog_id, dogId));
+
+  const [map] = row
+    ? await c
+        .get("db")
+        .select({
+          id: geneticMaps.id,
+          label: geneticMaps.label,
+          preliminary: geneticMaps.is_preliminary,
+          froh: fromMapFile<number[]>("{percentiles,froh}"),
+          heterozygosity: fromMapFile<number[]>("{percentiles,heterozygosity}"),
+        })
+        .from(geneticMaps)
+        .where(isActiveMap(c))
+    : [];
+  // Said only of a dog the map page will show.
+  const onMap = row?.status === "approved" && positionOn(map, row.position);
 
   return c.json({
     hasDna: !!row,
@@ -129,8 +198,14 @@ async function view(c: AppContext, dogId: string, canManage: boolean) {
     uploadedAt: row?.uploadedAt ?? null,
     researchConsent: row?.researchConsent ?? false,
     figures: row?.figures ?? null,
-    percentiles: null,
-    placement: null,
+    percentiles:
+      row && map
+        ? {
+            froh: percentileOf(map.froh, row.figures.froh),
+            heterozygosity: percentileOf(map.heterozygosity, row.figures.heterozygosity),
+          }
+        : null,
+    placement: onMap ? { mapLabel: map.label, preliminary: map.preliminary } : null,
     parents: await getParentStatuses(c.get("db"), dogId),
   });
 }
@@ -166,6 +241,109 @@ geneticsRoutes.get("/dogs/:id", requireLevel(10), async (c) => {
   const { auth, dog } = await dogFor(c, canViewDogGenetics);
   await checkParents(c, dog.id);
   return view(c, dog.id, canManageDogGenetics(auth, dog));
+});
+
+geneticsRoutes.get("/map", requirePermission("research:access"), async (c) => {
+  const auth = c.get("auth")!;
+  const db = c.get("db");
+  const [map] = await db
+    .select({
+      id: geneticMaps.id,
+      label: geneticMaps.label,
+      version: geneticMaps.version,
+      preliminary: geneticMaps.is_preliminary,
+      founderCount: geneticMaps.founder_count,
+      varianceShare: fromMapFile<number[]>("{varianceShare}"),
+    })
+    .from(geneticMaps)
+    .where(isActiveMap(c));
+  const collected = await db
+    .select({
+      id: dogs.id,
+      name: dogs.registered_name,
+      owner_id: dogs.owner_id,
+      position: storedPosition,
+    })
+    .from(dogGenotypes)
+    .innerJoin(dogs, eq(dogs.id, dogGenotypes.dog_id))
+    .innerJoin(dogGeneticResults, eq(dogGeneticResults.dog_id, dogGenotypes.dog_id))
+    .where(and(eq(dogs.club_id, c.get("clubId")), eq(dogs.status, "approved")));
+
+  // Only ever matched against the dogs on the map, so that a ?dog= which is no such
+  // dog, or not the viewer's to see, changes nothing.
+  const asked = c.req.query("dog")?.toLowerCase();
+  const rounded = (v: number) => Math.round(v * 1e4) / 1e4;
+  const points = collected.flatMap((dog): MapPoint[] => {
+    const at = positionOn(map, dog.position);
+    if (!at) return [];
+    const point = { x: rounded(at.x), y: rounded(at.y), z: rounded(at.z) };
+    // Whoever may see a dog's DNA may know which point it is.
+    if (!canViewDogGenetics(auth, dog)) return [{ ...point, kind: "other" }];
+    const kind = dog.id === asked ? "focus" : ownsDogGenetics(auth, dog) ? "mine" : "other";
+    return [{ ...point, kind, id: dog.id, name: dog.name }];
+  });
+
+  return c.json({
+    map: map
+      ? {
+          label: map.label,
+          version: map.version,
+          preliminary: map.preliminary,
+          founderCount: map.founderCount,
+          varianceShare: map.varianceShare,
+        }
+      : null,
+    collected: collected.length,
+    target: MAP_TARGET,
+    waiting: map ? collected.length - points.length : 0,
+    points: shuffle(points),
+  });
+});
+
+geneticsRoutes.get("/compare", requireLevel(10), async (c) => {
+  const auth = c.get("auth")!;
+  const db = c.get("db");
+  const asked = [c.req.query("a"), c.req.query("b")].map((id) =>
+    id && UUID.test(id) ? id.toLowerCase() : null
+  );
+  // Both in one query, and one answer for any failure, so neither is singled out.
+  const found = await db
+    .select({ id: dogs.id, owner_id: dogs.owner_id })
+    .from(dogs)
+    .where(
+      and(
+        eq(dogs.club_id, c.get("clubId")),
+        inArray(
+          dogs.id,
+          asked.filter((id) => id !== null)
+        )
+      )
+    );
+  const [a, b] = asked.map((id) => {
+    const dog = found.find((d) => d.id === id);
+    if (!dog || !canViewDogGenetics(auth, dog)) throw notFound("Dog");
+    return dog.id;
+  });
+  if (a === b) throw badRequest("Choose two different dogs");
+
+  const first = await loadGenotype(db, a);
+  const second = await loadGenotype(db, b);
+  if (!first || !second) throw new ApiError(409, "NO_DNA", "This dog has no DNA on file.");
+  // One of them is still waiting to be moved to the current core markers.
+  if (first.coreListId !== second.coreListId) {
+    return c.json({ sharedPct: null, percentile: null, comparable: false });
+  }
+  const chrom = await loadChromosomes(db, first.coreListId);
+  const { sharedPct } = compareDogs(first.codes, second.codes, chrom);
+  const [map] = await db
+    .select({ shared: fromMapFile<number[]>("{percentiles,shared}") })
+    .from(geneticMaps)
+    .where(isActiveMap(c));
+  return c.json({
+    sharedPct,
+    percentile: map ? percentileOf(map.shared, sharedPct) : null,
+    comparable: true,
+  });
 });
 
 geneticsRoutes.patch("/dogs/:id/consent", requireLevel(10), async (c) => {
