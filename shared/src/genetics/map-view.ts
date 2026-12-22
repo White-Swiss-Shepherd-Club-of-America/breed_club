@@ -43,22 +43,31 @@ export function countPoints(points: PlacedPoint[]) {
 
 const dogCount = (n: number) => `${n} ${n === 1 ? "dog" : "dogs"}`;
 
+/** What to call the plain dots: "other" only beside dogs that are marked. */
+export const othersLabel = ({ focus, mine }: { focus: number; mine: number }) =>
+  focus + mine > 0 ? "Other dogs" : "Dogs";
+
 /** The map in words, for those who cannot see it. Names only the dog being viewed. */
 export function mapSummary(points: PlacedPoint[]): string {
-  const { mine, other } = countPoints(points);
+  const counts = countPoints(points);
+  const { mine, other } = counts;
   const focus = points.find((p) => p.kind === "focus");
   return [
     `Map of ${dogCount(points.length)}.`,
     focus && `Viewing ${focus.name}.`,
     mine > 0 && `${focus ? "Your other dogs" : "Your dogs"}: ${mine}.`,
-    other > 0 && `Other dogs: ${other}.`,
+    other > 0 && `${othersLabel(counts)}: ${other}.`,
   ]
     .filter(Boolean)
     .join(" ");
 }
 
 export const collectedSentence = (collected: number, target: number) =>
-  `${dogCount(collected)} collected. A map needs about ${target}.`;
+  `${dogCount(collected)} collected. ${
+    collected < target
+      ? `A map needs about ${target}.`
+      : "The map appears when the club builds it."
+  }`;
 
 export const waitingSentence = (waiting: number) =>
   waiting > 0
@@ -80,22 +89,24 @@ export const matchDogs = (dogs: NamedDog[], query: string): NamedDog[] => {
 };
 
 /**
- * The index of the spot under the pointer, or -1. Among those within reach, one of a
- * higher rank is drawn on top and wins; otherwise the closest.
+ * The index of the spot at the pointer, or -1. Among those drawn under it, the one of
+ * the highest rank is on top and wins. With none under it, the closest within reach.
  */
 export function pickNearest(
-  spots: { x: number; y: number; reach: number; rank: number }[],
+  spots: { x: number; y: number; size: number; rank: number }[],
   x: number,
-  y: number
+  y: number,
+  reach: number
 ): number {
   let best = -1;
-  let bestRank = -1;
+  let bestLevel = -2;
   let bestDistance = Infinity;
   spots.forEach((spot, i) => {
     const distance = Math.hypot(spot.x - x, spot.y - y);
-    if (distance > spot.reach) return;
-    if (spot.rank > bestRank || (spot.rank === bestRank && distance < bestDistance)) {
-      [best, bestRank, bestDistance] = [i, spot.rank, distance];
+    if (distance > Math.max(spot.size, reach)) return;
+    const level = distance <= spot.size ? spot.rank : -1;
+    if (level > bestLevel || (level === bestLevel && distance < bestDistance)) {
+      [best, bestLevel, bestDistance] = [i, level, distance];
     }
   });
   return best;

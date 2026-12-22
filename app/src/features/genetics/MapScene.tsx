@@ -5,8 +5,9 @@
 import { useEffect, useId, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { fitPoints, mapSummary, pickNearest } from "@breed-club/shared/genetics";
-import { BUTTON, MARKS, RING_COLOR } from "./mapStyle";
+import { BUTTON, MARKS, MOUSE_REACH, RING_COLOR, TOUCH_REACH } from "./mapStyle";
 import type { MapPoint } from "./useGenetics";
 
 export interface MapViewProps {
@@ -18,21 +19,59 @@ export interface MapViewProps {
 
 /** Sizes in the units of the map, which runs from -1 to 1. */
 const RADIUS = { other: 0.032, mine: 0.055, focus: 0.12 };
+/** The white edge that keeps overlapping dots apart to the eye. */
+const EDGE = 0.007;
 const CAMERA_DISTANCE = 5.6;
 const FIELD_OF_VIEW = 35;
 /** Radians an arrow key turns the map, and how much + or - zooms. */
 const TURN = Math.PI / 24;
 const ZOOM = 1.15;
 
+/** One color for a whole shape, held in its corners so that shapes can be joined. */
+function paint(geometry: THREE.BufferGeometry, color: string) {
+  const { r, g, b } = new THREE.Color(color);
+  const corners = geometry.getAttribute("position").count;
+  const colors = Array.from({ length: corners }, () => [r, g, b]).flat();
+  return geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+}
+
+/** A dot with its white edge. Four segments make a diamond. */
+function dot(kind: MapPoint["kind"], segments: number, edge = EDGE) {
+  const radius = RADIUS[kind];
+  const parts = [
+    paint(new THREE.CircleGeometry(radius, segments), MARKS[kind].color),
+    paint(new THREE.RingGeometry(radius, radius + edge, segments), "#ffffff"),
+  ];
+  const joined = mergeGeometries(parts);
+  parts.forEach((part) => part.dispose());
+  return joined;
+}
+
+/**
+ * Turns a flat shape to the camera in the graphics card, so that instances need no
+ * work each frame. Each sits at one depth, so a nearer dot's edge covers a farther dot.
+ */
+function faceCamera(shader: { vertexShader: string }) {
+  shader.vertexShader = shader.vertexShader.replace(
+    "#include <project_vertex>",
+    `vec4 centre = vec4(0.0, 0.0, 0.0, 1.0);
+    #ifdef USE_INSTANCING
+      centre = instanceMatrix * centre;
+    #endif
+    vec4 mvPosition = modelViewMatrix * centre;
+    mvPosition.xy += transformed.xy * length(modelMatrix[0].xyz);
+    gl_Position = projectionMatrix * mvPosition;`
+  );
+}
+
 type Scene = ReturnType<typeof createScene>;
 
 function createScene(
   holder: HTMLDivElement,
-  gl: WebGL2RenderingContext,
-  canvas: HTMLCanvasElement,
+  renderer: THREE.WebGLRenderer,
   onHover: (point: MapPoint | null) => void
 ) {
-  const renderer = new THREE.WebGLRenderer({ canvas, context: gl });
+  const canvas = renderer.domElement;
   renderer.setClearColor("#ffffff");
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(FIELD_OF_VIEW, 1, 0.1, 50);
@@ -49,76 +88,77 @@ function createScene(
 
   // Shapes and paints shared by every set of points.
   const geometries = {
-    other: new THREE.SphereGeometry(RADIUS.other, 12, 8),
-    mine: new THREE.SphereGeometry(RADIUS.mine, 20, 14),
-    // Four segments make a diamond, turned to face the camera before each frame.
-    focus: new THREE.CircleGeometry(RADIUS.focus, 4),
-    halo: new THREE.CircleGeometry(RADIUS.focus * 1.35, 4),
-    ring: new THREE.RingGeometry(0.1, 0.125, 32),
+    other: dot("other", 16),
+    mine: dot("mine", 24),
+    focus: dot("focus", 4, EDGE * 2),
+    ring: paint(new THREE.RingGeometry(0.1, 0.125, 32), RING_COLOR),
     cube: new THREE.BoxGeometry(2, 2, 2),
   };
-  // Drawn over everything before it, so plain dots never hide it.
-  const onTop = (color: string) =>
-    new THREE.MeshBasicMaterial({ color, depthTest: false, depthWrite: false });
+  const facing = (onTop: boolean) => {
+    // On top: drawn over everything before it, so plain dots never hide it.
+    const material = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      depthTest: !onTop,
+      depthWrite: !onTop,
+    });
+    material.onBeforeCompile = faceCamera;
+    return material;
+  };
   const materials = {
-    other: new THREE.MeshBasicMaterial({ color: MARKS.other.color }),
-    mine: onTop(MARKS.mine.color),
-    focus: onTop(MARKS.focus.color),
-    halo: onTop("#ffffff"),
-    ring: onTop(RING_COLOR),
+    plain: facing(false),
+    onTop: facing(true),
     cube: new THREE.LineBasicMaterial({ color: "#d1d5db" }),
   };
 
   const cubeEdges = new THREE.EdgesGeometry(geometries.cube);
   scene.add(new THREE.LineSegments(cubeEdges, materials.cube));
-  const ring = new THREE.Mesh(geometries.ring, materials.ring);
-  ring.renderOrder = 4;
+  const ring = new THREE.Mesh(geometries.ring, materials.onTop);
+  ring.renderOrder = 3;
   ring.visible = false;
   scene.add(ring);
   const dots = new THREE.Group();
   scene.add(dots);
-  /** Turned to face the camera before each frame. */
-  let facing: THREE.Object3D[] = [ring];
 
   let points: MapPoint[] = [];
   let positions: THREE.Vector3[] = [];
   let plain: THREE.InstancedMesh | null = null;
   let highlightId: string | undefined;
-  /** Where the mouse rests, or the last tap, in pixels from the chart's corner. */
-  let pointer: { x: number; y: number } | null = null;
+  /** Where the mouse rests, in pixels from the chart's corner. */
+  let mouse: { x: number; y: number } | null = null;
+  /** The dog last tapped, held by id: the map may turn away from where the finger was. */
+  let tapped: string | undefined;
   let hovered: string | undefined;
   let frame = 0;
 
   // Only dogs with a name can be picked: the others have nothing to show.
+  const find = (at: { x: number; y: number }, reach: number) => {
+    const { clientWidth: width, clientHeight: height } = holder;
+    const pixelsPerUnit = height / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+    const spot = new THREE.Vector3();
+    const named = points.flatMap((point, i) => (point.name ? [{ point, at: positions[i] }] : []));
+    const spots = named.map(({ point, at }) => {
+      const size = (RADIUS[point.kind] * pixelsPerUnit) / camera.position.distanceTo(at);
+      spot.copy(at).project(camera);
+      return {
+        x: ((spot.x + 1) / 2) * width,
+        y: ((1 - spot.y) / 2) * height,
+        size,
+        rank: MARKS[point.kind].rank,
+      };
+    });
+    return named[pickNearest(spots, at.x, at.y, reach)]?.point;
+  };
   const pick = () => {
-    let found: MapPoint | null = null;
-    if (pointer) {
-      const { clientWidth: width, clientHeight: height } = holder;
-      const pixelsPerUnit = height / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-      const spot = new THREE.Vector3();
-      const named = points.flatMap((point, i) => (point.name ? [{ point, at: positions[i] }] : []));
-      const spots = named.map(({ point, at }) => {
-        const reach = (RADIUS[point.kind] * pixelsPerUnit) / camera.position.distanceTo(at);
-        spot.copy(at).project(camera);
-        return {
-          x: ((spot.x + 1) / 2) * width,
-          y: ((1 - spot.y) / 2) * height,
-          reach: Math.max(8, reach),
-          rank: MARKS[point.kind].rank,
-        };
-      });
-      found = named[pickNearest(spots, pointer.x, pointer.y)]?.point ?? null;
-    }
+    const found = mouse ? find(mouse, MOUSE_REACH) : points.find((p) => p.id && p.id === tapped);
     if (found?.id === hovered) return;
     hovered = found?.id;
-    onHover(found);
+    onHover(found ?? null);
   };
 
   const draw = () => {
     frame = 0;
     // With damping, this moves the camera on and asks for another frame until it is still.
     controls.update();
-    for (const object of facing) object.quaternion.copy(camera.quaternion);
     renderer.render(scene, camera);
     pick();
   };
@@ -149,23 +189,29 @@ function createScene(
   let pressed: { x: number; y: number } | null = null;
   const onDown = (event: PointerEvent) => {
     pressed = at(event);
+    if (event.pointerType === "touch") mouse = null;
   };
   const onMove = (event: PointerEvent) => {
-    // No names while dragging, and a finger has no resting place.
-    pointer = event.buttons || event.pointerType === "touch" ? null : at(event);
+    // A finger dragging turns the map, and the tapped dog stays picked.
+    if (event.pointerType === "touch") return;
+    tapped = undefined;
+    // No names while dragging.
+    mouse = event.buttons ? null : at(event);
     pick();
   };
   const onUp = (event: PointerEvent) => {
     const now = at(event);
     // A click or a tap, not the end of a drag.
-    if (pressed && Math.hypot(now.x - pressed.x, now.y - pressed.y) < 6) pointer = now;
+    const clicked = pressed && Math.hypot(now.x - pressed.x, now.y - pressed.y) < 6;
     pressed = null;
+    if (clicked && event.pointerType === "touch") tapped = find(now, TOUCH_REACH)?.id;
+    else if (clicked) mouse = now;
     pick();
   };
   const onLeave = (event: PointerEvent) => {
     // A finger "leaves" as soon as it lifts, which must not undo its tap.
     if (event.pointerType === "touch") return;
-    pointer = null;
+    mouse = null;
     pick();
   };
   canvas.addEventListener("pointerdown", onDown);
@@ -189,27 +235,19 @@ function createScene(
       positions = fitPoints(next).map(({ x, y, z }) => new THREE.Vector3(x, y, z));
       plain?.dispose();
       dots.clear();
-      facing = [ring];
 
       const others = positions.filter((_, i) => points[i].kind === "other");
-      plain = new THREE.InstancedMesh(geometries.other, materials.other, others.length);
+      plain = new THREE.InstancedMesh(geometries.other, materials.plain, others.length);
       const matrix = new THREE.Matrix4();
       others.forEach((p, i) => plain!.setMatrixAt(i, matrix.setPosition(p)));
       dots.add(plain);
 
-      const mark = (kind: "mine" | "focus" | "halo", position: THREE.Vector3, order: number) => {
-        const mesh = new THREE.Mesh(geometries[kind], materials[kind]);
-        mesh.position.copy(position);
-        mesh.renderOrder = order;
+      points.forEach(({ kind }, i) => {
+        if (kind === "other") return;
+        const mesh = new THREE.Mesh(geometries[kind], materials.onTop);
+        mesh.position.copy(positions[i]);
+        mesh.renderOrder = MARKS[kind].rank;
         dots.add(mesh);
-        if (kind !== "mine") facing.push(mesh);
-      };
-      points.forEach((point, i) => {
-        if (point.kind === "mine") mark("mine", positions[i], 1);
-        if (point.kind === "focus") {
-          mark("halo", positions[i], 2);
-          mark("focus", positions[i], 3);
-        }
       });
       // The order of the points changes with every request, so look again under the pointer.
       placeRing();
@@ -217,6 +255,12 @@ function createScene(
     setHighlight(id: string | undefined) {
       highlightId = id;
       placeRing();
+    },
+    /** Drops what the mouse or a tap picked, for a choice made elsewhere. */
+    forget() {
+      mouse = null;
+      tapped = undefined;
+      hovered = undefined;
     },
     /** Turns the camera around the map, and moves it nearer or farther. */
     move(across: number, up: number, zoom: number) {
@@ -274,8 +318,11 @@ export function MapScene({
   points,
   onHover,
   highlightId,
+  chosenId,
   onUnavailable,
 }: MapViewProps & {
+  /** The dog chosen from the list, which takes over from the pointer. */
+  chosenId: string | undefined;
   /** WebGL cannot be had, or was lost. */
   onUnavailable(): void;
 }) {
@@ -298,10 +345,17 @@ export function MapScene({
       callbacks.current.onUnavailable();
       return;
     }
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ canvas, context: gl });
+    } catch {
+      callbacks.current.onUnavailable();
+      return;
+    }
     element.append(canvas);
     const onLost = () => callbacks.current.onUnavailable();
     canvas.addEventListener("webglcontextlost", onLost);
-    const created = createScene(element, gl, canvas, (point) => callbacks.current.onHover(point));
+    const created = createScene(element, renderer, (point) => callbacks.current.onHover(point));
     scene.current = created;
     return () => {
       canvas.removeEventListener("webglcontextlost", onLost);
@@ -313,6 +367,7 @@ export function MapScene({
 
   useEffect(() => scene.current?.setPoints(points), [points]);
   useEffect(() => scene.current?.setHighlight(highlightId), [highlightId]);
+  useEffect(() => scene.current?.forget(), [chosenId]);
 
   return (
     <>
@@ -329,7 +384,7 @@ export function MapScene({
           event.preventDefault();
           scene.current?.move(...move);
         }}
-        className="relative h-80 sm:h-[30rem] rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-900"
+        className="relative h-80 sm:h-[30rem] max-h-[70vh] rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-900"
       />
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <p id={hintId} className="text-sm text-gray-600">

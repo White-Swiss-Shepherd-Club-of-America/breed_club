@@ -10,5 +10,9 @@ export const MARKS: Record<MapPoint["kind"], { color: string; rank: number }> = 
 /** Around the dog picked from the list or under the pointer. */
 export const RING_COLOR = "#111827";
 
+/** How close, in pixels, a mouse or a finger must come to a dot to pick it. */
+export const MOUSE_REACH = 8;
+export const TOUCH_REACH = 20;
+
 export const BUTTON =
   "px-3 py-1.5 text-sm bg-white text-gray-700 border border-gray-300 rounded-lg hover:bg-gray-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-900";

@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { ClerkProvider } from "@clerk/clerk-react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Layout } from "@/components/Layout";
+import { PageLoadBoundary } from "@/components/PageLoadBoundary";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { HomePage } from "@/pages/HomePage";
 import { RegisterPage } from "@/pages/RegisterPage";
@@ -221,9 +222,11 @@ export function App() {
                 path="/genetic-map"
                 element={
                   <ProtectedRoute minLevel={20}>
-                    <Suspense fallback={<p className="text-sm text-gray-600">Loading…</p>}>
-                      <GeneticMapPage />
-                    </Suspense>
+                    <PageLoadBoundary message="The genetic map didn't load.">
+                      <Suspense fallback={<p className="text-sm text-gray-600">Loading…</p>}>
+                        <GeneticMapPage />
+                      </Suspense>
+                    </PageLoadBoundary>
                   </ProtectedRoute>
                 }
               />

@@ -54,15 +54,25 @@ describe("countPoints and mapSummary", () => {
     );
   });
 
+  it("calls the plain dots other dogs only beside marked ones", () => {
+    expect(mapSummary([point("other"), point("other")])).toBe("Map of 2 dogs. Dogs: 2.");
+  });
+
   it("says your dogs when none is being viewed", () => {
     expect(mapSummary([point("mine", "Sif")])).toBe("Map of 1 dog. Your dogs: 1.");
   });
 });
 
 describe("sentences", () => {
-  it("says how many dogs are collected", () => {
+  it("says how many dogs are collected and how many a map needs", () => {
     expect(collectedSentence(12, 30)).toBe("12 dogs collected. A map needs about 30.");
     expect(collectedSentence(1, 30)).toBe("1 dog collected. A map needs about 30.");
+  });
+
+  it("no longer asks for more once there are enough", () => {
+    const built = "The map appears when the club builds it.";
+    expect(collectedSentence(30, 30)).toBe(`30 dogs collected. ${built}`);
+    expect(collectedSentence(38, 30)).toBe(`38 dogs collected. ${built}`);
   });
 
   it("says how many dogs are waiting, if any", () => {
@@ -106,14 +116,19 @@ describe("namedDogs and matchDogs", () => {
 });
 
 describe("pickNearest", () => {
-  const spot = (x: number, rank: number) => ({ x, y: 0, reach: 10, rank });
+  const spot = (x: number, rank: number) => ({ x, y: 0, size: 4, rank });
 
   it("finds the closest spot within reach", () => {
-    expect(pickNearest([spot(0, 0), spot(8, 0)], 6, 0)).toBe(1);
-    expect(pickNearest([spot(0, 0)], 11, 0)).toBe(-1);
+    expect(pickNearest([spot(0, 0), spot(20, 0)], 13, 0, 8)).toBe(1);
+    expect(pickNearest([spot(0, 0)], 9, 0, 8)).toBe(-1);
+    expect(pickNearest([spot(0, 0)], 19, 0, 20)).toBe(0);
   });
 
   it("prefers the spot drawn on top", () => {
-    expect(pickNearest([spot(0, 2), spot(8, 0)], 6, 0)).toBe(0);
+    expect(pickNearest([spot(0, 2), spot(3, 0)], 3, 0, 8)).toBe(0);
+  });
+
+  it("does not let a higher rank farther off win over the spot under the pointer", () => {
+    expect(pickNearest([spot(0, 0), spot(15, 2)], 1, 0, 20)).toBe(0);
   });
 });

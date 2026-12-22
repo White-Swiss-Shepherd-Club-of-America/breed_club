@@ -1,7 +1,7 @@
 /** The genetic map on two of its axes, drawn flat. Needs no WebGL. */
-import { useState } from "react";
-import { fitPoints, mapSummary } from "@breed-club/shared/genetics";
-import { MARKS, RING_COLOR } from "./mapStyle";
+import { useRef, useState } from "react";
+import { fitPoints, mapSummary, pickNearest } from "@breed-club/shared/genetics";
+import { MARKS, MOUSE_REACH, RING_COLOR, TOUCH_REACH } from "./mapStyle";
 import type { MapViewProps } from "./MapScene";
 
 const AXIS_PAIRS = [
@@ -13,6 +13,8 @@ const AXIS_PAIRS = [
 /** The drawing is SIZE by SIZE, and -1 to 1 on the map spans REACH either side of the middle. */
 const SIZE = 400;
 const REACH = 180;
+/** Each kind's radius, or half its width for the diamond. */
+const RADIUS = { other: 4.5, mine: 8, focus: 16 };
 
 export function FlatMap({ points, onHover, highlightId }: MapViewProps) {
   const [pair, setPair] = useState(0);
@@ -26,6 +28,21 @@ export function FlatMap({ points, onHover, highlightId }: MapViewProps) {
     }))
     // Plain dots first, so that they never cover the viewer's.
     .sort((a, b) => MARKS[a.point.kind].rank - MARKS[b.point.kind].rank);
+  /** What last pressed on the drawing: a finger needs more room than a mouse. */
+  const pressedBy = useRef("mouse");
+
+  // Only dogs with a name can be picked: the others have nothing to show.
+  const find = (event: React.MouseEvent<SVGSVGElement>, reach: number) => {
+    const toScreen = event.currentTarget.getScreenCTM()!;
+    const named = dots.filter((dot) => dot.point.name);
+    const spots = named.map(({ point, x, y }) => ({
+      x: toScreen.a * x + toScreen.e,
+      y: toScreen.d * y + toScreen.f,
+      size: toScreen.a * RADIUS[point.kind],
+      rank: MARKS[point.kind].rank,
+    }));
+    return named[pickNearest(spots, event.clientX, event.clientY, reach)]?.point ?? null;
+  };
   const ringed = highlightId ? dots.find((dot) => dot.point.id === highlightId) : undefined;
 
   return (
@@ -48,31 +65,31 @@ export function FlatMap({ points, onHover, highlightId }: MapViewProps) {
         viewBox={`0 0 ${SIZE} ${SIZE}`}
         role="img"
         aria-label={mapSummary(points)}
-        className="block w-full max-w-[30rem] mx-auto"
+        className="block w-full max-w-[30rem] max-h-[70vh] mx-auto"
+        onPointerDown={(event) => (pressedBy.current = event.pointerType)}
+        onPointerMove={(event) =>
+          event.pointerType !== "touch" && onHover(find(event, MOUSE_REACH))
+        }
+        // A finger "leaves" as soon as it lifts, which must not undo its tap.
+        onPointerLeave={(event) => event.pointerType !== "touch" && onHover(null)}
+        // A click or tap away from every named dog clears the name shown.
+        onClick={(event) =>
+          onHover(find(event, pressedBy.current === "touch" ? TOUCH_REACH : MOUSE_REACH))
+        }
       >
         {dots.map(({ point, x, y }, i) => {
-          // Only dogs with a name answer the pointer: the others have nothing to show.
-          const hover = point.name
-            ? {
-                onPointerEnter: () => onHover(point),
-                // A finger "leaves" as soon as it lifts, which must not undo its tap.
-                onPointerLeave: (event: React.PointerEvent) =>
-                  event.pointerType !== "touch" && onHover(null),
-                onClick: () => onHover(point),
-              }
-            : { pointerEvents: "none" as const };
-          const fill = MARKS[point.kind].color;
+          const r = RADIUS[point.kind];
+          // The white edge keeps overlapping dots apart to the eye.
+          const look = { fill: MARKS[point.kind].color, stroke: "#ffffff", paintOrder: "stroke" };
           return point.kind === "focus" ? (
             <path
               key={i}
-              d={`M${x} ${y - 16}L${x + 16} ${y}L${x} ${y + 16}L${x - 16} ${y}Z`}
-              fill={fill}
-              stroke="#ffffff"
-              strokeWidth={3}
-              {...hover}
+              d={`M${x} ${y - r}L${x + r} ${y}L${x} ${y + r}L${x - r} ${y}Z`}
+              strokeWidth={5}
+              {...look}
             />
           ) : (
-            <circle key={i} cx={x} cy={y} r={point.kind === "mine" ? 8 : 4.5} fill={fill} {...hover} />
+            <circle key={i} cx={x} cy={y} r={r} strokeWidth={3} {...look} />
           );
         })}
         {ringed && (
@@ -83,7 +100,6 @@ export function FlatMap({ points, onHover, highlightId }: MapViewProps) {
             fill="none"
             stroke={RING_COLOR}
             strokeWidth={2.5}
-            pointerEvents="none"
           />
         )}
       </svg>

@@ -10,6 +10,7 @@ import {
   countPoints,
   matchDogs,
   namedDogs,
+  othersLabel,
   sharedPairsWording,
   varianceSentence,
   waitingSentence,
@@ -85,7 +86,8 @@ function MapContents({ data }: { data: GeneticMap }) {
   const { isAdmin, hasMinLevel } = useTiers();
   const [flat, setFlat] = useState(false);
   const [no3d, setNo3d] = useState(false);
-  const [hovered, setHovered] = useState<MapPoint | null>(null);
+  /** Under the mouse, or last tapped. */
+  const [hoveredId, setHoveredId] = useState<string>();
   const [chosenId, setChosenId] = useState<string>();
 
   if (!map) return <p className="text-gray-700">{collectedSentence(collected, target)}</p>;
@@ -106,18 +108,23 @@ function MapContents({ data }: { data: GeneticMap }) {
       hasMinLevel(member, PERMISSIONS["genetics:view_all"].minLevel));
   const dogs = namedDogs(points);
   const chosen = dogs.find((dog) => dog.id === chosenId);
-  const shownName = hovered?.name ?? chosen?.name;
+  // A hovered dog that a refetch has taken off the map counts no longer.
+  const marked = dogs.find((dog) => dog.id === hoveredId) ?? chosen;
   const view = {
     points,
-    onHover: setHovered,
-    highlightId: hovered?.id ?? chosen?.id,
+    onHover: (point: MapPoint | null) => setHoveredId(point?.id),
+    highlightId: marked?.id,
   };
   const showFlat = flat || no3d;
   const show = (nextFlat: boolean) => {
     setFlat(nextFlat);
     // Choosing 3D tries it again.
     setNo3d(false);
-    setHovered(null);
+    setHoveredId(undefined);
+  };
+  const choose = (id: string | undefined) => {
+    setChosenId(id);
+    setHoveredId(undefined);
   };
 
   return (
@@ -143,9 +150,9 @@ function MapContents({ data }: { data: GeneticMap }) {
             </p>
           )}
           <div className="relative">
-            {shownName && (
+            {marked && (
               <p className="pointer-events-none absolute right-0 top-0 z-10 max-w-[60%] break-words rounded bg-gray-900/90 px-2 py-1 text-sm text-white">
-                {shownName}
+                {marked.name}
               </p>
             )}
             {showFlat ? (
@@ -153,9 +160,10 @@ function MapContents({ data }: { data: GeneticMap }) {
             ) : (
               <MapScene
                 {...view}
+                chosenId={chosenId}
                 onUnavailable={() => {
                   setNo3d(true);
-                  setHovered(null);
+                  setHoveredId(undefined);
                 }}
               />
             )}
@@ -172,7 +180,7 @@ function MapContents({ data }: { data: GeneticMap }) {
 
       <div className="space-y-4">
         <Legend points={points} />
-        {seesAllDogs && <FindDog dogs={dogs} chosenId={chosenId} onChoose={setChosenId} />}
+        {seesAllDogs && <FindDog dogs={dogs} chosenId={chosenId} onChoose={choose} />}
         <Compare dogs={dogs} focusId={points.find((p) => p.kind === "focus")?.id} />
       </div>
     </div>
@@ -185,7 +193,7 @@ function Legend({ points }: { points: MapPoint[] }) {
   const rows = [
     { kind: "focus" as const, text: `${focus?.name} (viewing)` },
     { kind: "mine" as const, text: `${focus ? "Your other dogs" : "Your dogs"} (${counts.mine})` },
-    { kind: "other" as const, text: `Other dogs (${counts.other})` },
+    { kind: "other" as const, text: `${othersLabel(counts)} (${counts.other})` },
   ];
   return (
     <ul aria-label="Key" className="space-y-1 text-sm text-gray-700">
