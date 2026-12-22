@@ -2018,7 +2018,8 @@ export function DogDetailPage() {
             key={tab.id}
             onClick={() => {
               setActiveTab(tab.id);
-              if (tab.id === "genetics") setGeneticsDogId(dog.id);
+              // On leaving too: Back from another dog's page arrives here without a click.
+              if (activeTab === "genetics" || tab.id === "genetics") setGeneticsDogId(dog.id);
             }}
             className={`px-4 py-2 text-sm font-medium whitespace-nowrap transition focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-gray-900 ${
               activeTab === tab.id

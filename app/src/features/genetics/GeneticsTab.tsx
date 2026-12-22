@@ -292,7 +292,9 @@ function Parents({
                 ? `This dog's DNA does not fit its listed ${role}, ${parentName}. A mixed-up file is a common cause. ${
                     canManage
                       ? "Check the sample number against your Embark account and replace the file if it is wrong. If the file is right, contact the club."
-                      : "The dog's owner sees this too."
+                      : approved
+                        ? "The dog's owner sees this too."
+                        : "The owner sees this once the club approves the dog."
                   }`
                 : STATUS_WORDS[status]}
             </p>

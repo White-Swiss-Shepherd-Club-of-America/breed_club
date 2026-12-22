@@ -181,6 +181,8 @@ export function useSetResearchConsent(dogId: string) {
       );
     },
     onSuccess: (view) => queryClient.setQueryData(["dogGenetics", dogId], view),
+    // The change may have been saved even if the answer was lost.
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["dogGenetics", dogId] }),
   });
 }
 

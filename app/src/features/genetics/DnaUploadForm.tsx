@@ -1,5 +1,6 @@
 /** Choose a DNA file, confirm whose it is, agree, and upload it. */
 import { useEffect, useRef, useState } from "react";
+import { useIsMutating } from "@tanstack/react-query";
 import {
   CONSENT_TEXT,
   CONSENT_VERSION,
@@ -8,7 +9,7 @@ import {
   type DnaFileProblem,
 } from "@breed-club/shared/genetics";
 import type { DnaReadRequest, DnaReadResult } from "./dna-reader.worker";
-import { errorText, useUploadDna, type DnaWarning } from "./useGenetics";
+import { errorText, uploadKey, useUploadDna, type DnaWarning } from "./useGenetics";
 
 /** The server's limit on the file as chosen. */
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -31,9 +32,14 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
   const [choice, setChoice] = useState<Choice>({ state: "none" });
   const [isThisDog, setIsThisDog] = useState(false);
   const [agreed, setAgreed] = useState(false);
-  const [research, setResearch] = useState(researchConsent);
+  // Undefined until the box is changed here: until then it follows the server.
+  const [researchEdit, setResearch] = useState<boolean>();
+  const research = researchEdit ?? researchConsent;
   const [uploadError, setUploadError] = useState<string>();
   const upload = useUploadDna(dogId);
+  // Also true of an upload started before the person left this page and came back.
+  const running = useIsMutating({ mutationKey: uploadKey(dogId) });
+  const uploading = upload.isPending || running > 0;
   const worker = useRef<Worker | null>(null);
   /** The latest file picked, so that a slower earlier one is ignored. */
   const picked = useRef<File | null>(null);
@@ -91,7 +97,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (choice.state !== "ready" || !isThisDog || !agreed || upload.isPending) return;
+    if (choice.state !== "ready" || !isThisDog || !agreed || uploading) return;
     setUploadError(undefined);
     const { sampleNumber, checksum, genotypes, chromPos, names } = choice.dna;
     try {
@@ -130,7 +136,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
           ref={input}
           id="dna-file"
           type="file"
-          disabled={upload.isPending}
+          disabled={uploading}
           onChange={(e) => readFile(e.target.files?.[0])}
           className="block w-full text-sm text-gray-700 file:mr-3 file:px-3 file:py-2 file:text-sm file:bg-white file:text-gray-700 file:border file:border-gray-300 file:rounded-lg hover:file:bg-gray-50 focus-visible:outline-2 focus-visible:outline-gray-900"
         />
@@ -138,7 +144,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
 
       <p role="status" className="text-sm text-gray-600 empty:!m-0">
         {choice.state === "reading" && "Reading the file…"}
-        {upload.isPending && "Uploading…"}
+        {uploading && "Uploading…"}
       </p>
 
       {choice.state === "problem" && (
@@ -148,7 +154,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
       )}
 
       {choice.state === "ready" && (
-        <fieldset disabled={upload.isPending} className="space-y-3">
+        <fieldset disabled={uploading} className="space-y-3">
           <p className="text-sm text-gray-700 break-words">
             {choice.dna.sampleNumber ? (
               <>
@@ -183,7 +189,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
 
       <button
         type="submit"
-        disabled={choice.state !== "ready" || !isThisDog || !agreed || upload.isPending}
+        disabled={choice.state !== "ready" || !isThisDog || !agreed || uploading}
         className="px-4 py-2 text-sm bg-gray-900 text-white rounded-lg hover:bg-gray-800 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-900"
       >
         Upload
