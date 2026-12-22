@@ -13,6 +13,8 @@
  *   females have two X chromosomes and an unreadable (0) Y
  * - parents: [sire, dam] (swapped if their sexes say so). The child inherits in long blocks,
  *   one crossover per 100 Mb on average, whatever marker count each dog reports
+ * - group: a family within the breed, whose letter frequencies differ a little from the breed's.
+ *   Ignored for a dog with parents, which has whatever they have
  */
 import { encodePair, type MarkerList } from "@breed-club/shared/genetics";
 
@@ -31,6 +33,8 @@ const X = 39;
 const Y = 40;
 const MT = 42;
 const CROSSOVER_SPACING = 100e6;
+/** The furthest a group's letter frequency at one marker is from the breed's. */
+const GROUP_SHIFT = 0.4;
 
 /** 38 autosomes of 92 down to 24 Mb (2.2 Gb in all), then X, Y, the shared region and MT. */
 const LENGTHS = [
@@ -97,6 +101,12 @@ function buildUniverse() {
   return { chrom, pos, frequency, genotypes, names, start };
 }
 
+/** Depends only on the group and the marker's index. */
+function groupFrequency(frequency: number, group: number, u: number): number {
+  const shift = (mix(mix(group + 0x1234567) ^ u) / 4294967296) * 2 - 1;
+  return Math.min(1, Math.max(0, frequency + shift * GROUP_SHIFT));
+}
+
 let universe: ReturnType<typeof buildUniverse> | undefined;
 const subsets = new Map<number, { indexes: Uint32Array; markers: MarkerList }>();
 
@@ -148,6 +158,7 @@ export function syntheticDog(opts: {
   markers?: number;
   sex?: "male" | "female";
   parents?: [SyntheticDog, SyntheticDog];
+  group?: number;
 }): SyntheticDog {
   universe ??= buildUniverse();
   const { chrom, frequency, genotypes } = universe;
@@ -170,8 +181,10 @@ export function syntheticDog(opts: {
     maternal = new Uint8Array(UNIVERSE);
     paternal = new Uint8Array(UNIVERSE);
     for (let u = 0; u < UNIVERSE; u++) {
-      maternal[u] = next() < frequency[u] ? 1 : 0;
-      paternal[u] = next() < frequency[u] ? 1 : 0;
+      const share =
+        opts.group === undefined ? frequency[u] : groupFrequency(frequency[u], opts.group, u);
+      maternal[u] = next() < share ? 1 : 0;
+      paternal[u] = next() < share ? 1 : 0;
     }
     if (sex === "male") copy(X, maternal, paternal);
     copy(Y, maternal, paternal);
