@@ -16,6 +16,7 @@ import { notFound } from "../errors.js";
 import type { Env } from "../types.js";
 import { canManageDogGenetics } from "./access.js";
 import type { CheckedUpload } from "./check-upload.js";
+import { placeUpload } from "./placement.js";
 import { dnaPrefix, makeFingerprint, rebuildCore, resultValues } from "./store.js";
 
 export interface Warning {
@@ -133,6 +134,22 @@ export async function storeUpload(target: Target, upload: CheckedUpload): Promis
       }
       const coreListId = upload.core?.id ?? listId!;
 
+      // Before any genotype or result is written: see placeUpload. In a savepoint,
+      // because a failed query would otherwise abort the whole upload.
+      const position = await tx
+        .transaction((savepoint) =>
+          placeUpload(savepoint, clubId, {
+            coreListId,
+            codes: upload.coreCodes,
+            hash: upload.genotypeHash,
+          })
+        )
+        .catch((err) => {
+          // The message only: the error object can carry the query's parameters.
+          console.error(`placing dog ${dogId} on the map failed: ${(err as Error).message}`);
+          return null;
+        });
+
       written = true;
       await env.CERTIFICATES_BUCKET.put(key, upload.original, {
         customMetadata: { ext: isZip ? "zip" : "tped" },
@@ -161,8 +178,9 @@ export async function storeUpload(target: Target, upload: CheckedUpload): Promis
         .values({ dog_id: dogId, ...genotype })
         .onConflictDoUpdate({ target: dogGenotypes.dog_id, set: genotype });
 
-      // A new file also leaves any map position behind.
-      const result = { ...resultValues(figures), map_id: null, x: null, y: null, z: null };
+      // A new file never keeps the old one's map position.
+      const unplaced = { map_id: null, x: null, y: null, z: null };
+      const result = { ...resultValues(figures), ...(position ?? unplaced) };
       await tx
         .insert(dogGeneticResults)
         .values({ dog_id: dogId, ...result })

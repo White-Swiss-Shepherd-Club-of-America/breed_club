@@ -321,6 +321,54 @@ npm run db:seed      # Seed default data
 npm run db:studio    # Open Drizzle Studio (DB browser)
 ```
 
+## Genetic map
+
+The diversity map is built from a founding group of dogs whose DNA has been
+uploaded, written to one file, and loaded into the database. Both commands use
+`DATABASE_URL` and `CLUB_SLUG`, as `db:seed` does, and file paths are relative to
+where you run them.
+
+Maps use the core markers, those every chip in use shares, so dogs tested on
+different chips can all be founders. `build-map` first brings any dog's core
+genotypes up to date.
+
+1. Ask for a founding group. Dogs that are close relatives of others are left
+   out. `--silent` keeps npm's own output out of the file.
+
+   ```bash
+   npm run --silent --workspace=@breed-club/api genetics:build-map -- --suggest-founders > founders.yaml
+   ```
+
+2. Review `founders.yaml`, one `- <dog id>  # name` line per founder, then build:
+
+   ```bash
+   npm run --workspace=@breed-club/api genetics:build-map -- \
+     --founders founders.yaml --label "2027 map" --version 2027-01 --out map.json
+   ```
+
+   - At least 30 founders are needed; `--preliminary` allows as few as 4. A map
+     from fewer than 50 is marked preliminary.
+   - `--previous old.json` turns the new map to line up with the last one, so
+     that dogs move as little as possible.
+   - `--originals <folder>` re-reads downloaded original files, named
+     `<dog id>.tped` or `<dog id>.zip`, and stops if one differs from what the
+     database holds.
+   - A median error above 0.25 means positions on the map are not very stable.
+
+3. Load it. The map becomes the active one and every dog is placed on it, all in
+   one transaction:
+
+   ```bash
+   npm run --workspace=@breed-club/api genetics:load-map -- map.json
+   ```
+
+   Loading the same file again changes nothing, but places any dog still waiting,
+   for example one uploaded with a set of markers the map had not seen.
+
+**Keep real data out of public repositories.** Never commit raw DNA files. A
+founders list holds dog names and IDs, and a map file built from real dogs is
+derived from their DNA: keep both in your deployment's private configuration.
+
 ## Deployment
 
 Push to `main` → Cloudflare Pages auto-builds the frontend. API deploys via GitHub Actions or manual `wrangler deploy`.
