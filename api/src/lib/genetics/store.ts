@@ -21,7 +21,7 @@ import { ApiError } from "../errors.js";
 import type { Env } from "../types.js";
 
 const AUTOSOMES = 38;
-const FINGERPRINT_MARKERS = 512;
+export const FINGERPRINT_MARKERS = 512;
 
 /**
  * Everything about one dog's DNA lives under this R2 prefix. Pass the id as the
@@ -215,11 +215,12 @@ export async function deleteDogDna(
     await tx
       .delete(parentageChecks)
       .where(or(eq(parentageChecks.dog_id, dogId), eq(parentageChecks.parent_id, dogId)));
-    await tx.delete(dogGeneticResults).where(eq(dogGeneticResults.dog_id, dogId));
+    // Genotypes before results, the order uploads and rebuilds write them in.
     const removed = await tx
       .delete(dogGenotypes)
       .where(eq(dogGenotypes.dog_id, dogId))
       .returning({ id: dogGenotypes.id });
+    await tx.delete(dogGeneticResults).where(eq(dogGeneticResults.dog_id, dogId));
     await alsoDelete?.(tx, dog, removed.length > 0);
 
     try {

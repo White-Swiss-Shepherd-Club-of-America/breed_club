@@ -7,7 +7,9 @@
  */
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
 import {
   computeFigures,
   encodeChromPos,
@@ -37,7 +39,7 @@ import { checkUpload } from "../lib/genetics/check-upload.js";
 import { storeUpload } from "../lib/genetics/upload.js";
 import { createTestAuth } from "../test/auth.js";
 import { createFakeBucket } from "../test/bucket.js";
-import { getTestDb, TEST_DATABASE_URL } from "../test/db.js";
+import { getTestDb, lockDnaTables, TEST_DATABASE_URL } from "../test/db.js";
 import { hasDb } from "../test/setup.js";
 import { syntheticDog, toTped, type SyntheticDog } from "../test/synthetic-dna.js";
 
@@ -210,7 +212,10 @@ describe.skipIf(!hasDb)("genetics routes", () => {
     }
   }
 
+  let unlock: () => Promise<void>;
+
   beforeAll(async () => {
+    unlock = await lockDnaTables();
     const [club, other] = await db
       .insert(clubs)
       .values([
@@ -247,7 +252,7 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       contactId[who] = contact.id;
       memberId[who] = member.id;
     }
-  });
+  }, 120_000);
 
   beforeEach(async () => {
     env.CERTIFICATES_BUCKET = createFakeBucket();
@@ -264,6 +269,7 @@ describe.skipIf(!hasDb)("genetics routes", () => {
     await db.delete(contacts).where(inArray(contacts.club_id, both));
     await db.delete(membershipTiers).where(inArray(membershipTiers.club_id, both));
     await db.delete(clubs).where(inArray(clubs.id, both));
+    await unlock();
   });
 
   const DOG_ROUTES: [string, string][] = [
@@ -729,6 +735,39 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       tx.insert(dogGenotypes).values({ ...row, dog_id: dogId });
   }
 
+  /**
+   * Holds `lock`, starts `request`, and once it is waiting reports whether `probe`
+   * can still be locked without waiting.
+   */
+  async function whileHolding(lock: SQL, request: () => Promise<Response>, probe: SQL) {
+    const other = postgres(TEST_DATABASE_URL, { max: 1 });
+    const holder = drizzle(other);
+    let pending!: Promise<Response>;
+    let free = false;
+    await holder
+      .transaction(async (tx) => {
+        await tx.execute(lock);
+        const [{ pid }] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+        pending = request();
+        // Waiting on this transaction, not on whatever another test file holds.
+        await vi.waitFor(async () => {
+          const blocked = await db.execute(
+            sql`SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`
+          );
+          expect(blocked.length).toBeGreaterThan(0);
+        });
+        free = await tx.execute(probe).then(
+          () => true,
+          () => false
+        );
+        tx.rollback();
+      })
+      .catch(() => {});
+    await pending;
+    await other.end();
+    return free;
+  }
+
   describe("making yourself the owner", () => {
     const REFUSAL = "Only an admin can assign this dog to you.";
 
@@ -836,6 +875,17 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       const { approve } = await transfer(dogId, "approver");
       expect((await whileLocked(dogId, approve, dna(dogId))).status).toBe(403);
       expect(await ownerOf(dogId)).toBe(contactId.owner);
+    });
+
+    it("by transfer takes the dog's lock before the transfer's", async () => {
+      const dogId = await dogWithDna();
+      const { approve } = await transfer(dogId, "stranger");
+      const transferFree = await whileHolding(
+        sql`SELECT 1 FROM dogs WHERE id = ${dogId} FOR UPDATE`,
+        approve,
+        sql`SELECT 1 FROM dog_ownership_transfers WHERE dog_id = ${dogId} FOR UPDATE NOWAIT`
+      );
+      expect(transferFree).toBe(true);
     });
   });
 
@@ -1334,6 +1384,17 @@ describe.skipIf(!hasDb)("genetics routes", () => {
         expect(res.status).toBe(409);
         expect(await genotypeRow(dogId)).toBeDefined();
       });
+    });
+
+    it("locks genotypes before results, as rebuilding does", async () => {
+      const dogId = await newDog();
+      await uploadOk(dogId, syntheticDog({ seed: 1, markers: SMALL }));
+      const resultsFree = await whileHolding(
+        sql`SELECT 1 FROM dog_genotypes WHERE dog_id = ${dogId} FOR UPDATE`,
+        () => call("DELETE", `/api/genetics/dogs/${dogId}`, "owner"),
+        sql`SELECT 1 FROM dog_genetic_results WHERE dog_id = ${dogId} FOR UPDATE NOWAIT`
+      );
+      expect(resultsFree).toBe(true);
     });
 
     it("re-checks access under the lock before deleting DNA", async () => {

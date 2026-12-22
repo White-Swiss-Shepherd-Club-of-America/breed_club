@@ -7,6 +7,8 @@
  * - PATCH  /dogs/:id/consent       — change the research choice (owner, admin)
  * - GET    /dogs/:id/original      — download the file (owner, admin)
  * - DELETE /dogs/:id               — remove the DNA (owner, admin)
+ * - GET    /parentage              — listed parents the DNA disagrees with (genetics:view_all)
+ * - PATCH  /parentage/:id          — record the club's review (genetics:view_all)
  *
  * To anyone without the access a route needs, a dog looks like one that does not
  * exist. Access is checked before the request body or any DNA table is read.
@@ -17,7 +19,7 @@ import { z } from "zod";
 import type { AuthContext } from "@breed-club/shared";
 import type { Env } from "../lib/types.js";
 import type { Database } from "../db/client.js";
-import { requireLevel } from "../middleware/rbac.js";
+import { requireLevel, requirePermission } from "../middleware/rbac.js";
 import { dogGeneticResults, dogGenotypes, dogs, geneticMarkerLists } from "../db/schema.js";
 import { badRequest, notFound } from "../lib/errors.js";
 import { logDnaEvent, type AuditChange, type DnaAction } from "../lib/audit.js";
@@ -29,6 +31,13 @@ import {
 import { checkUpload } from "../lib/genetics/check-upload.js";
 import { storeUpload } from "../lib/genetics/upload.js";
 import { deleteDogDna } from "../lib/genetics/store.js";
+import {
+  GenotypeCache,
+  getParentStatuses,
+  listParentChecks,
+  reviewParentCheck,
+  runNeededParentChecks,
+} from "../lib/genetics/parentage.js";
 
 type AppContext = Context<{
   Bindings: Env;
@@ -45,6 +54,12 @@ const MAX_REQUEST_BYTES = 40 * 1024 * 1024;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const consentSchema = z.object({ researchConsent: z.boolean() });
+const reviewSchema = z.object({
+  outcome: z.enum(["wrong_file", "wrong_pedigree", "unresolved"]).nullable(),
+  note: z.string().trim().max(2000).optional(),
+});
+/** Dogs whose parents one request may compare, to stay within the CPU budget. */
+const CHECKS_PER_REQUEST = 5;
 
 const geneticsRoutes = new Hono<{
   Bindings: Env;
@@ -65,6 +80,13 @@ async function dogFor(c: AppContext, allowed: typeof canViewDogGenetics) {
   if (!dog || !allowed(auth, dog)) throw notFound("Dog");
   return { auth, dog };
 }
+
+/** Brings parent checks up to date. A failure never fails the request. */
+const checkParents = (c: AppContext, opts: { dogId?: string; genotypes?: GenotypeCache } = {}) =>
+  runNeededParentChecks(c.get("db"), c.get("clubId"), {
+    ...opts,
+    limit: CHECKS_PER_REQUEST,
+  }).catch((err) => console.error("parent checks failed", err));
 
 const log = (c: AppContext, dogId: string, action: DnaAction, changes: AuditChange[] = []) =>
   logDnaEvent(c.get("db"), {
@@ -108,7 +130,7 @@ async function view(c: AppContext, dogId: string, canManage: boolean) {
     figures: row?.figures ?? null,
     percentiles: null,
     placement: null,
-    parents: [],
+    parents: await getParentStatuses(c.get("db"), dogId),
   });
 }
 
@@ -135,11 +157,13 @@ geneticsRoutes.post("/dogs/:id/dna", requireLevel(10), async (c) => {
     { env: c.env, db, auth, clubId: c.get("clubId"), dogId: dog.id },
     await checkUpload(db, form, dog.id)
   );
+  await checkParents(c, { dogId: dog.id });
   return c.json({ warnings }, 201);
 });
 
 geneticsRoutes.get("/dogs/:id", requireLevel(10), async (c) => {
   const { auth, dog } = await dogFor(c, canViewDogGenetics);
+  await checkParents(c, { dogId: dog.id });
   return view(c, dog.id, canManageDogGenetics(auth, dog));
 });
 
@@ -206,6 +230,23 @@ geneticsRoutes.delete("/dogs/:id", requireLevel(10), async (c) => {
     });
   });
   return c.body(null, 204);
+});
+
+geneticsRoutes.get("/parentage", requirePermission("genetics:view_all"), async (c) => {
+  const genotypes = new GenotypeCache();
+  await checkParents(c, { genotypes });
+  return c.json({ checks: await listParentChecks(c.get("db"), c.get("clubId"), genotypes) });
+});
+
+geneticsRoutes.patch("/parentage/:id", requirePermission("genetics:view_all"), async (c) => {
+  const id = c.req.param("id");
+  if (!UUID.test(id)) throw notFound("Parent check");
+  const body = await c.req.json().catch(() => {
+    throw badRequest("Expected JSON");
+  });
+  const review = reviewSchema.parse(body);
+  await reviewParentCheck(c.get("db"), c.get("clubId"), c.get("auth")!.memberId!, id, review);
+  return c.json({ id, outcome: review.outcome });
 });
 
 export { geneticsRoutes };

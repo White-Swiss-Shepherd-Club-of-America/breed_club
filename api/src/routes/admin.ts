@@ -1378,6 +1378,8 @@ adminRoutes.post("/transfers/:id/approve", requirePermission("dogs:approve"), as
   }
 
   const updated = await db.transaction(async (tx) => {
+    // The dog first, then the transfer: deleting a dog takes them in that order.
+    await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, transfer.dog_id)).for("update");
     await assertMayAssignOwner(tx, auth, transfer.dog_id, transfer.to_owner_id);
 
     // Update transfer status

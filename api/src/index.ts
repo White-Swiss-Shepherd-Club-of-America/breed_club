@@ -29,6 +29,7 @@ import { clubs } from "./db/schema.js";
 import { eq } from "drizzle-orm";
 import { refreshHealthStatisticsCache } from "./lib/compute-health-stats.js";
 import { rebuildCore } from "./lib/genetics/store.js";
+import { runNeededParentChecks } from "./lib/genetics/parentage.js";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -198,6 +199,9 @@ export default {
           ),
           rebuildCore(db, club.id, { limit: 10 }).catch((err) =>
             console.error("core rebuild failed", err)
+          ),
+          runNeededParentChecks(db, club.id, { limit: 10 }).catch((err) =>
+            console.error("parent checks failed", err)
           ),
         ]
       : [];

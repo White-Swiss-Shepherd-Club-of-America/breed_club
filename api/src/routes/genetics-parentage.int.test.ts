@@ -1,0 +1,622 @@
+/**
+ * Checking listed parents against DNA, through the real app.
+ *
+ * Rows are committed, as in genetics.int.test.ts, so both files take the same
+ * lock and every DNA row and marker list is removed before each test.
+ */
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { eq, inArray } from "drizzle-orm";
+import {
+  CONSENT_VERSION,
+  encodeChromPos,
+  pack,
+} from "@breed-club/shared/genetics";
+import worker from "../index.js";
+import {
+  clubs,
+  contacts,
+  dogAuditLogs,
+  dogGeneticResults,
+  dogGenotypes,
+  dogs,
+  geneticMarkerLists,
+  members,
+  membershipTiers,
+  parentageChecks,
+} from "../db/schema.js";
+import * as parentage from "../lib/genetics/parentage.js";
+import { createTestAuth } from "../test/auth.js";
+import { createFakeBucket } from "../test/bucket.js";
+import { getTestDb, lockDnaTables, TEST_DATABASE_URL } from "../test/db.js";
+import { hasDb } from "../test/setup.js";
+import { syntheticDog, type SyntheticDog } from "../test/synthetic-dna.js";
+
+/** Lets one test make the checks fail while every other test runs them for real. */
+const broken = vi.hoisted(() => ({ checks: false }));
+vi.mock("../lib/genetics/parentage.js", async (original) => {
+  const real = await original<typeof import("../lib/genetics/parentage.js")>();
+  return {
+    ...real,
+    runNeededParentChecks: (...args: Parameters<typeof real.runNeededParentChecks>) =>
+      broken.checks
+        ? Promise.reject(new Error("checks are down"))
+        : real.runNeededParentChecks(...args),
+  };
+});
+
+// Enough for a verdict: at least 10,000 markers on chromosomes 1 to 38.
+const SMALL = 11_000;
+const LARGE = 13_500;
+
+const grandsire = syntheticDog({ seed: 11, markers: SMALL, sex: "male" });
+const granddam = syntheticDog({ seed: 12, markers: SMALL, sex: "female" });
+const littermates = (seed: number, markers = SMALL) =>
+  syntheticDog({ seed, markers, sex: "male", parents: [grandsire, granddam] });
+const sireDna = littermates(13);
+const brotherDna = littermates(14);
+const damDna = syntheticDog({ seed: 15, markers: SMALL, sex: "female" });
+const pupOf = (markers: number) =>
+  syntheticDog({ seed: 16, markers, sex: "male", parents: [sireDna, damDna] });
+const pupDna = pupOf(SMALL);
+const grandpupDna = syntheticDog({
+  seed: 18,
+  markers: SMALL,
+  sex: "female",
+  parents: [pupDna, syntheticDog({ seed: 17, markers: SMALL, sex: "female" })],
+});
+
+const { publicKey, token } = createTestAuth();
+type Who = "owner" | "stranger" | "viewer" | "admin";
+const WHO: Who[] = ["owner", "stranger", "viewer", "admin"];
+
+interface Listed {
+  id: string;
+  dog: { id: string; name: string };
+  parent: { id: string; name: string };
+  role: string;
+  verdict: string;
+  oppositePct: number;
+  trioPct: number | null;
+  outcome: string | null;
+  note: string | null;
+  fits: { id: string; name: string }[];
+}
+
+describe.skipIf(!hasDb)("parent checks", () => {
+  const db = getTestDb();
+  const nonce = randomUUID().slice(0, 8);
+  const env = {
+    DATABASE_URL: TEST_DATABASE_URL,
+    CLUB_SLUG: `parents-${nonce}`,
+    CLERK_SECRET_KEY: "sk_test_offline",
+    CLERK_JWT_KEY: publicKey,
+    CERTIFICATES_BUCKET: createFakeBucket(),
+  };
+  let clubId: string;
+  let otherClubId: string;
+  const contactId = {} as Record<Who, string>;
+  const memberId = {} as Record<Who, string>;
+  const checksums = new Set<string>();
+  let unlock: () => Promise<void>;
+  let names = 0;
+
+  const user = (who: Who) => `user_${who}_${nonce}`;
+
+  function call(method: string, path: string, who?: Who, body?: unknown) {
+    return worker.fetch(
+      new Request(`http://localhost/api/genetics${path}`, {
+        method,
+        body:
+          body === undefined || body instanceof FormData ? (body as FormData) : JSON.stringify(body),
+        headers: who ? { Authorization: `Bearer ${token(user(who))}` } : {},
+      }),
+      env as never
+    );
+  }
+
+  async function newDog(
+    values: Partial<typeof dogs.$inferInsert> = {},
+    owner: Who = "owner"
+  ): Promise<string> {
+    const [dog] = await db
+      .insert(dogs)
+      .values({
+        club_id: clubId,
+        registered_name: `Synthetic ${nonce} ${++names}`,
+        owner_id: contactId[owner],
+        status: "approved",
+        ...values,
+      })
+      .returning({ id: dogs.id });
+    return dog.id;
+  }
+
+  async function upload(dogId: string, dna: SyntheticDog) {
+    const chromPos = encodeChromPos(dna.markers);
+    const markerNames = dna.markers.names.join("\n");
+    const checksum = Buffer.from(
+      await crypto.subtle.digest("SHA-256", Buffer.concat([chromPos, Buffer.from(markerNames)]))
+    ).toString("hex");
+    checksums.add(checksum);
+    const data = new FormData();
+    const fields = {
+      original: new Blob([`1 original ${dogId}`]),
+      genotypes: new Blob([pack(dna.codes) as BlobPart]),
+      markerListChecksum: checksum,
+      chromPos: new Blob([chromPos as BlobPart]),
+      markerNames,
+      consent: "true",
+      consentVersion: CONSENT_VERSION,
+      researchConsent: "false",
+    };
+    for (const [key, value] of Object.entries(fields)) data.set(key, value);
+    const res = await call("POST", `/dogs/${dogId}/dna`, "admin", data);
+    expect(res.status).toBe(201);
+  }
+
+  async function dogWith(dna: SyntheticDog, values: Partial<typeof dogs.$inferInsert> = {}) {
+    const id = await newDog(values);
+    await upload(id, dna);
+    return id;
+  }
+
+  const relist = (dogId: string, values: { sire_id?: string | null; dam_id?: string | null }) =>
+    db.update(dogs).set(values).where(eq(dogs.id, dogId));
+
+  async function parents(dogId: string, who: Who = "owner") {
+    const res = await call("GET", `/dogs/${dogId}`, who);
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { parents: parentage.ParentStatus[] }).parents;
+  }
+  const statuses = async (dogId: string) =>
+    Object.fromEntries((await parents(dogId)).map((p) => [p.role, p.status]));
+
+  async function review(who: Who = "viewer") {
+    const res = await call("GET", "/parentage", who);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    return ((await res.json()) as { checks: Listed[] }).checks;
+  }
+
+  const patch = (id: string, body: unknown, who: Who = "viewer") =>
+    call("PATCH", `/parentage/${id}`, who, body);
+
+  const storedChecks = (dogId: string) =>
+    db.select().from(parentageChecks).where(eq(parentageChecks.dog_id, dogId));
+
+  async function clearDna() {
+    const ids = db
+      .select({ id: dogs.id })
+      .from(dogs)
+      .where(inArray(dogs.club_id, [clubId, otherClubId]));
+    await db.delete(parentageChecks).where(inArray(parentageChecks.dog_id, ids));
+    await db.delete(dogGeneticResults).where(inArray(dogGeneticResults.dog_id, ids));
+    await db.delete(dogGenotypes).where(inArray(dogGenotypes.dog_id, ids));
+    if (checksums.size) {
+      await db.delete(geneticMarkerLists).where(inArray(geneticMarkerLists.checksum, [...checksums]));
+    }
+  }
+
+  beforeAll(async () => {
+    unlock = await lockDnaTables();
+    const [club, other] = await db
+      .insert(clubs)
+      .values([
+        { name: `Parent Club ${nonce}`, slug: env.CLUB_SLUG, breed_name: "Test Breed" },
+        { name: `Other Club ${nonce}`, slug: `parents-other-${nonce}`, breed_name: "Test Breed" },
+      ])
+      .returning({ id: clubs.id });
+    clubId = club.id;
+    otherClubId = other.id;
+    await db.insert(membershipTiers).values([
+      { club_id: clubId, slug: "member", label: "Member", level: 20 },
+      { club_id: clubId, slug: "admin", label: "Admin", level: 100 },
+    ]);
+    for (const who of WHO) {
+      const [contact] = await db
+        .insert(contacts)
+        .values({ club_id: clubId, full_name: `${who} ${nonce}` })
+        .returning({ id: contacts.id });
+      const [member] = await db
+        .insert(members)
+        .values({
+          club_id: clubId,
+          contact_id: contact.id,
+          clerk_user_id: user(who),
+          tier: who === "admin" ? "admin" : "member",
+          membership_status: "active",
+          can_view_genetics: who === "viewer",
+        })
+        .returning({ id: members.id });
+      contactId[who] = contact.id;
+      memberId[who] = member.id;
+    }
+  }, 120_000);
+
+  beforeEach(async () => {
+    broken.checks = false;
+    env.CERTIFICATES_BUCKET = createFakeBucket();
+    // Dogs too, so that candidates from one test never appear in the next.
+    await clearDna();
+    await db.delete(dogAuditLogs).where(eq(dogAuditLogs.club_id, clubId));
+    await db.delete(dogs).where(inArray(dogs.club_id, [clubId, otherClubId]));
+  });
+
+  afterAll(async () => {
+    if (!clubId) return;
+    const both = [clubId, otherClubId];
+    await clearDna();
+    await db.delete(dogAuditLogs).where(inArray(dogAuditLogs.club_id, both));
+    await db.delete(dogs).where(inArray(dogs.club_id, both));
+    await db.delete(members).where(inArray(members.club_id, both));
+    await db.delete(contacts).where(inArray(contacts.club_id, both));
+    await db.delete(membershipTiers).where(inArray(membershipTiers.club_id, both));
+    await db.delete(clubs).where(inArray(clubs.id, both));
+    await unlock();
+  });
+
+  /** A pup listed with its sire's full brother; the true sire has DNA too. */
+  async function wrongSire(sireValues: Partial<typeof dogs.$inferInsert> = {}) {
+    const sire = await dogWith(sireDna, sireValues);
+    const brother = await dogWith(brotherDna);
+    const pup = await dogWith(pupDna, { sire_id: brother, date_of_birth: "2024-05-01" });
+    return { sire, brother, pup };
+  }
+
+  describe("statuses and the review list", () => {
+    it("finds the true sire consistent and lists nothing", async () => {
+      const sire = await dogWith(sireDna);
+      const pup = await dogWith(pupDna, { sire_id: sire });
+      const [{ registered_name }] = await db.select().from(dogs).where(eq(dogs.id, sire));
+      expect(await parents(pup)).toEqual([
+        { role: "sire", parentName: registered_name, status: "consistent", outcome: null },
+      ]);
+      expect(await review()).toEqual([]);
+    });
+
+    it("shows a sire's full brother as a mismatch and offers the true sire to the club only", async () => {
+      const { sire, brother, pup } = await wrongSire();
+      const owner = await parents(pup);
+      expect(owner).toEqual([
+        { role: "sire", parentName: expect.any(String), status: "mismatch", outcome: null },
+      ]);
+      expect(JSON.stringify(owner)).not.toContain(sire);
+      expect(await parents(pup, "viewer")).toEqual(owner);
+
+      const checks = await review();
+      expect(checks).toEqual([
+        {
+          id: expect.any(String),
+          dog: { id: pup, name: expect.any(String) },
+          parent: { id: brother, name: owner[0].parentName },
+          role: "sire",
+          verdict: "mismatch",
+          oppositePct: expect.any(Number),
+          trioPct: null,
+          outcome: null,
+          note: null,
+          fits: [{ id: sire, name: expect.any(String) }],
+        },
+      ]);
+      expect(checks[0].oppositePct).toBeGreaterThan(0.3);
+    });
+
+    it("hides the pup from the listed parent's owner", async () => {
+      const sire = await newDog({}, "stranger");
+      await upload(sire, sireDna);
+      const pup = await dogWith(pupDna, { sire_id: sire });
+      expect((await call("GET", `/dogs/${pup}`, "stranger")).status).toBe(404);
+    });
+
+    it("refuses both parentage routes without the permission", async () => {
+      const { pup } = await wrongSire();
+      await parents(pup);
+      const [check] = await storedChecks(pup);
+      for (const who of ["stranger", "owner", undefined] as const) {
+        const list = await call("GET", "/parentage", who);
+        const change = await call("PATCH", `/parentage/${check.id}`, who, { outcome: "unresolved" });
+        for (const res of [list, change]) {
+          expect(res.status).toBe(403);
+          expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+        }
+      }
+      expect((await storedChecks(pup))[0].outcome).toBeNull();
+    });
+
+    it("says when a parent has no DNA, and nothing when the dog has none", async () => {
+      const sire = await newDog();
+      const dam = await dogWith(damDna);
+      const pup = await dogWith(pupDna, { sire_id: sire, dam_id: dam });
+      expect(await statuses(pup)).toEqual({ sire: "no_dna", dam: "consistent" });
+      const bare = await newDog({ sire_id: dam, dam_id: dam });
+      expect(await parents(bare)).toEqual([]);
+    });
+
+    it("compares a pup and sire tested on different chip versions", async () => {
+      const sire = await dogWith(sireDna);
+      const pup = await dogWith(pupOf(LARGE), { sire_id: sire });
+      expect(await statuses(pup)).toEqual({ sire: "consistent" });
+    });
+
+    it("is pending while one of the pair waits for the core list", async () => {
+      const pup = await dogWith(pupOf(LARGE));
+      const sire = await newDog();
+      await upload(sire, sireDna);
+      // The smaller list is now the core; put the pup back to waiting for it.
+      const [{ marker_list_id }] = await db
+        .select()
+        .from(dogGenotypes)
+        .where(eq(dogGenotypes.dog_id, pup));
+      await db
+        .update(dogGenotypes)
+        .set({ core_list_id: marker_list_id, core_genotypes: pack(pupOf(LARGE).codes) })
+        .where(eq(dogGenotypes.dog_id, pup));
+      await relist(pup, { sire_id: sire });
+      expect(await statuses(pup)).toEqual({ sire: "pending" });
+      expect(await storedChecks(pup)).toEqual([]);
+    });
+
+    it("follows a sire corrected directly in the database", async () => {
+      const { sire, pup } = await wrongSire();
+      expect(await statuses(pup)).toEqual({ sire: "mismatch" });
+      await relist(pup, { sire_id: sire });
+      expect(await statuses(pup)).toEqual({ sire: "consistent" });
+      expect(await review()).toEqual([]);
+    });
+
+    it("finds a sire consistent again after he was swapped out and back", async () => {
+      const sire = await dogWith(sireDna);
+      const dam = await dogWith(damDna);
+      const wrong = await dogWith(damDna);
+      const pup = await dogWith(pupDna, { sire_id: sire, dam_id: dam });
+      expect(await statuses(pup)).toEqual({ sire: "consistent", dam: "consistent" });
+      await relist(pup, { dam_id: null, sire_id: wrong });
+      await relist(pup, { dam_id: dam });
+      expect(await statuses(pup)).toEqual({ sire: "unclear", dam: "unclear" });
+      await relist(pup, { sire_id: sire });
+      expect(await statuses(pup)).toEqual({ sire: "consistent", dam: "consistent" });
+      expect(await review()).toEqual([]);
+    });
+  });
+
+  describe("both parents", () => {
+    /** The "sire" was sent the dam's file: fine one at a time, impossible together. */
+    async function damTwice() {
+      const sire = await dogWith(damDna);
+      const dam = await dogWith(damDna);
+      const pup = await dogWith(pupDna, { sire_id: sire, dam_id: dam });
+      return { sire, dam, pup };
+    }
+
+    it("calls both unclear when each fits alone and the two cannot together", async () => {
+      const { pup } = await damTwice();
+      expect(await statuses(pup)).toEqual({ sire: "unclear", dam: "unclear" });
+      const checks = await review();
+      expect(checks.map((c) => c.role).sort()).toEqual(["dam", "sire"]);
+      for (const check of checks) {
+        expect(check.trioPct).toBeGreaterThan(0.3);
+        expect(check.oppositePct).toBeLessThan(0.1);
+      }
+    });
+
+    it("clears the dam once the wrong sire is corrected", async () => {
+      const { pup } = await damTwice();
+      const right = await dogWith(sireDna);
+      await relist(pup, { sire_id: right });
+      expect(await statuses(pup)).toEqual({ sire: "consistent", dam: "consistent" });
+    });
+
+    it("clears the dam once the wrong sire is removed", async () => {
+      const { pup } = await damTwice();
+      await relist(pup, { sire_id: null });
+      expect(await statuses(pup)).toEqual({ dam: "consistent" });
+    });
+
+    it("never serves a trio figure from a file that has been replaced", async () => {
+      const { sire, pup } = await damTwice();
+      await parents(pup);
+      // Replace the file without letting any check run.
+      broken.checks = true;
+      await upload(sire, sireDna);
+      expect(await statuses(pup)).toEqual({ sire: "pending", dam: "pending" });
+      expect(await review()).toEqual([]);
+      broken.checks = false;
+      expect(await statuses(pup)).toEqual({ sire: "consistent", dam: "consistent" });
+    });
+
+    it("keeps a review when only the other parent's arrival caused the recheck", async () => {
+      const { pup } = await wrongSire();
+      const dam = await newDog();
+      await relist(pup, { dam_id: dam });
+      const [check] = await review();
+      expect((await patch(check.id, { outcome: "unresolved", note: "asked" })).status).toBe(200);
+      await upload(dam, damDna);
+      expect(await statuses(pup)).toEqual({ sire: "mismatch", dam: "consistent" });
+      const [after] = await review();
+      expect(after).toMatchObject({ id: check.id, outcome: "unresolved", note: "asked", fits: [] });
+      expect(after.trioPct).not.toBeNull();
+    });
+  });
+
+  describe("reviews", () => {
+    it("shows the owner the outcome and never the note or candidates", async () => {
+      const { sire, pup } = await wrongSire();
+      const [check] = await review();
+      const res = await patch(check.id, { outcome: "wrong_pedigree", note: "  private remark  " });
+      expect(res.status).toBe(200);
+      const owner = await (await call("GET", `/dogs/${pup}`, "owner")).text();
+      expect(owner).toContain('"outcome":"wrong_pedigree"');
+      for (const secret of ["private remark", "fits", "oppositePct", "trioPct", "review", sire]) {
+        expect(owner).not.toContain(secret);
+      }
+      const [listed] = await review();
+      expect(listed).toMatchObject({ outcome: "wrong_pedigree", note: "private remark", fits: [] });
+      const [stored] = await storedChecks(pup);
+      expect(stored.reviewed_by).toBe(memberId.viewer);
+      expect(stored.reviewed_at).toBeInstanceOf(Date);
+    });
+
+    it("reopens a review, bringing the candidates back", async () => {
+      const { pup } = await wrongSire();
+      const [check] = await review();
+      await patch(check.id, { outcome: "unresolved", note: "waiting" });
+      expect((await patch(check.id, { outcome: null })).status).toBe(200);
+      const [listed] = await review();
+      expect(listed).toMatchObject({ outcome: null, note: "waiting" });
+      expect(listed.fits).toHaveLength(1);
+      expect((await storedChecks(pup))[0]).toMatchObject({ reviewed_by: null, reviewed_at: null });
+    });
+
+    it("clears the outcome when the file is replaced by the right one", async () => {
+      const sire = await dogWith(brotherDna);
+      const pup = await dogWith(pupDna, { sire_id: sire });
+      const [check] = await review();
+      await patch(check.id, { outcome: "wrong_file", note: "mixed up" });
+      await upload(sire, sireDna);
+      expect(await parents(pup)).toMatchObject([{ status: "consistent", outcome: null }]);
+      expect((await storedChecks(pup))[0]).toMatchObject({
+        outcome: null,
+        note: null,
+        reviewed_by: null,
+        reviewed_at: null,
+      });
+      // The reviewer's page still has the old result on it.
+      expect((await patch(check.id, { outcome: "wrong_pedigree" })).status).toBe(404);
+    });
+
+    it("answers 404 for a check that is not current or not in this club", async () => {
+      const { sire, pup } = await wrongSire();
+      const [check] = await review();
+      await relist(pup, { sire_id: sire });
+      const body = { outcome: "unresolved" };
+      expect((await patch(check.id, body)).status).toBe(404);
+      expect((await patch(randomUUID(), body)).status).toBe(404);
+      expect((await patch("not-a-uuid", body)).status).toBe(404);
+      await relist(pup, { sire_id: check.parent.id });
+      await db.update(dogs).set({ club_id: otherClubId }).where(eq(dogs.id, pup));
+      expect((await patch(check.id, body)).status).toBe(404);
+      expect(await review()).toEqual([]);
+      expect((await storedChecks(pup))[0].outcome).toBeNull();
+    });
+
+    it("refuses an unknown outcome and an over-long note", async () => {
+      await wrongSire();
+      const [check] = await review();
+      for (const body of [
+        { outcome: "guilty" },
+        {},
+        { outcome: "unresolved", note: "x".repeat(2001) },
+      ]) {
+        expect((await patch(check.id, body)).status).toBe(422);
+      }
+      const longest = { outcome: "unresolved", note: ` ${"x".repeat(2000)} ` };
+      expect((await patch(check.id, longest)).status).toBe(200);
+    });
+
+    it("lists mismatches before unclear pairs", async () => {
+      const sire = await dogWith(damDna);
+      const dam = await dogWith(damDna);
+      await dogWith(pupDna, { registered_name: "Aaa", sire_id: sire, dam_id: dam });
+      const brother = await dogWith(brotherDna);
+      await dogWith(pupDna, { registered_name: "Zzz", sire_id: brother });
+      expect((await review()).map((c) => c.verdict)).toEqual(["mismatch", "unclear", "unclear"]);
+    });
+  });
+
+  describe("candidates", () => {
+    const fits = async () => (await review())[0].fits.map((f) => f.id);
+
+    it("leaves out a dog registered as the wrong sex", async () => {
+      await wrongSire({ sex: "female" });
+      expect(await fits()).toEqual([]);
+    });
+
+    it.each(["2024-05-01", "2025-01-01"])("leaves out a dog born %s, not before the pup", async (born) => {
+      await wrongSire({ date_of_birth: born });
+      expect(await fits()).toEqual([]);
+    });
+
+    it("keeps a dog of the right sex born before the pup", async () => {
+      const { sire } = await wrongSire({ sex: "male", date_of_birth: "2020-01-01" });
+      expect(await fits()).toEqual([sire]);
+    });
+
+    it("leaves out copies of the pup's own DNA, its offspring and its listed dam", async () => {
+      const { sire, pup } = await wrongSire();
+      await dogWith(pupDna);
+      await dogWith(grandpupDna, { sire_id: pup });
+      const offspring = await dogWith(sireDna, { dam_id: pup });
+      expect(await fits()).toEqual([sire]);
+      // As the listed dam, the true sire's DNA is not offered either.
+      await relist(pup, { dam_id: sire });
+      const offered = (await review()).flatMap((c) => c.fits.map((f) => f.id));
+      expect(offered).not.toContain(sire);
+      expect(offered).not.toContain(offspring);
+    });
+
+    it("leaves out a full brother of the true sire", async () => {
+      const { sire, pup } = await wrongSire();
+      // With another brother listed, the first one is free to be offered, and is not.
+      await relist(pup, { sire_id: await dogWith(littermates(20)) });
+      expect(await fits()).toEqual([sire]);
+    });
+  });
+
+  describe("when checks run", () => {
+    it("checks an upload's pairs without a page being opened", async () => {
+      const pup = await dogWith(pupDna);
+      const sire = await newDog();
+      await relist(pup, { sire_id: sire });
+      await upload(sire, sireDna);
+      expect(await storedChecks(pup)).toMatchObject([{ role: "sire", verdict: "consistent" }]);
+    });
+
+    it("checks pairs from the hourly job even when another job fails", async () => {
+      const sire = await dogWith(sireDna);
+      const pup = await dogWith(pupDna);
+      await relist(pup, { sire_id: sire });
+      const jobs: Promise<unknown>[] = [];
+      await worker.scheduled({} as ScheduledEvent, env as never, {
+        waitUntil: (job: Promise<unknown>) => jobs.push(job),
+      } as unknown as ExecutionContext);
+      await Promise.all(jobs);
+      expect(await storedChecks(pup)).toHaveLength(1);
+    });
+
+    it("keeps pages and uploads working when the checks fail", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const sire = await dogWith(sireDna);
+      broken.checks = true;
+      const pup = await dogWith(pupDna, { sire_id: sire });
+      expect(await statuses(pup)).toEqual({ sire: "pending" });
+      expect(await review()).toEqual([]);
+      expect(log).toHaveBeenCalled();
+      log.mockRestore();
+    });
+
+    it("stops at the limit, counting dogs checked", async () => {
+      const sire = await dogWith(sireDna);
+      const first = await dogWith(pupDna);
+      const second = await dogWith(pupDna);
+      await relist(first, { sire_id: sire });
+      await relist(second, { sire_id: sire });
+      const run = () => parentage.runNeededParentChecks(db, clubId, { dogId: sire, limit: 1 });
+      expect([await run(), await run(), await run()]).toEqual([1, 1, 0]);
+    });
+
+    it("stores nothing for genotypes that changed while being compared", async () => {
+      const sire = await dogWith(sireDna);
+      const pup = await dogWith(pupDna);
+      await relist(pup, { sire_id: sire });
+      const genotypes = new parentage.GenotypeCache();
+      await genotypes.load(db, [pup, sire]);
+      await db
+        .update(dogGenotypes)
+        .set({ genotype_hash: "0".repeat(64) })
+        .where(eq(dogGenotypes.dog_id, sire));
+      expect(await parentage.runNeededParentChecks(db, clubId, { limit: 5, genotypes })).toBe(0);
+      expect(await storedChecks(pup)).toEqual([]);
+    });
+  });
+});
