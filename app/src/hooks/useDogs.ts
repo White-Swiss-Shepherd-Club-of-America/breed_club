@@ -10,6 +10,7 @@ import type { Dog, DogMicrochip, DogAuditLog, DogFilterOptions, HealthRating, He
 interface DogResponse {
   dog: Dog;
   canManageClearances?: boolean;
+  canViewGenetics?: boolean;
   pendingTransfer?: DogOwnershipTransfer | null;
 }
 

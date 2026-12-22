@@ -1,9 +1,9 @@
 /**
  * Dog detail page with tab-based layout.
- * Tabs: Overview, Pedigree, Health Records, Progeny.
+ * Tabs: Overview, Pedigree, Health Records, Progeny, Genetics.
  */
 
-import { useState, useRef } from "react";
+import { useState, useRef, lazy, Suspense } from "react";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { useDog, useDogPedigree, useDogProgeny, useDogAuditLog, useTransferDog, useAdminUpdateDog, useRecalculateHealthRating, useUpdateBreedingMetadata, useHealthConditions, useCreateHealthCondition, useUpdateHealthCondition, useDeleteHealthCondition, useConditionTypes, useDeleteDog, useUpdateDog, useUpdateOwnerDogFields, useDeleteDogRegistration, useAddDogMicrochip, useDeleteDogMicrochip, useAdminDeleteDog } from "@/hooks/useDogs";
 import { useAdminDeleteClearance } from "@/hooks/useAdmin";
@@ -20,6 +20,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { ratingToHex, ratingBgClass, effectiveScore, scoreToColor, RATING_COLORS, formatAge } from "@/lib/health-colors";
 import { formatDate } from "@/lib/utils";
+import type { DnaWarning } from "@/features/genetics/useGenetics";
 import type { Dog, DogMicrochip, DogAuditLog, DogRegistration, DogHealthClearance, Contact, HealthRating, BreedingStatus, HealthCondition } from "@breed-club/shared";
 
 const API_BASE = import.meta.env.VITE_API_URL || "/api";
@@ -40,9 +41,14 @@ function getBadgeSvgUrl(dogId: string): string {
   return `${(import.meta.env.VITE_API_URL || '').replace(/\/api\/?$/, '')}/dogs/${dogId}/badge.svg`;
 }
 
+// Loaded on first use, so the DNA file reader stays out of the main bundle.
+const GeneticsTab = lazy(() =>
+  import("@/features/genetics/GeneticsTab").then((m) => ({ default: m.GeneticsTab }))
+);
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type TabId = "overview" | "pedigree" | "health" | "progeny" | "history";
+type TabId = "overview" | "pedigree" | "health" | "progeny" | "genetics" | "history";
 type SortField = "category" | "test_name" | "date" | "result" | "status" | "age";
 type SortOrder = "asc" | "desc";
 
@@ -1740,6 +1746,7 @@ export function DogDetailPage() {
   const [showEditOwnerModal, setShowEditOwnerModal] = useState(false);
   const [showDeleteDogModal, setShowDeleteDogModal] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [dnaWarnings, setDnaWarnings] = useState<{ dogId: string; list: DnaWarning[] }>();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const adminUpdateMutation = useAdminUpdateDog();
   const recalcMutation = useRecalculateHealthRating();
@@ -1846,7 +1853,7 @@ export function DogDetailPage() {
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-start justify-between gap-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
               <h1 className="text-2xl font-bold text-gray-900 truncate">{dog.registered_name}</h1>
               {dog.call_name && (
@@ -1897,7 +1904,7 @@ export function DogDetailPage() {
                 <ExternalLink className="h-3.5 w-3.5 text-gray-400" />
               </a>
             )}
-            <div className="flex gap-2 flex-shrink-0 flex-wrap justify-end">
+            <div className="flex gap-2 flex-wrap justify-end">
               {/* Owner/submitter actions: pending dog — edit + delete */}
               {!canEdit && (data.canManageClearances || dog.submitted_by === member?.id) && dog.status === "pending" && (
                 <>
@@ -2000,12 +2007,17 @@ export function DogDetailPage() {
       </div>
 
       {/* Tab Bar */}
-      <div className="flex gap-1 border-b border-gray-200 mb-4">
-        {[...BASE_TABS, ...(canEdit ? [{ id: "history" as TabId, label: "Edit History" }] : [])].map((tab) => (
+      {/* w-0 min-w-full: on a narrow screen the tabs scroll instead of widening the page. */}
+      <div className="flex gap-1 border-b border-gray-200 mb-4 overflow-x-auto w-0 min-w-full">
+        {[
+          ...BASE_TABS,
+          ...(data.canViewGenetics ? [{ id: "genetics" as TabId, label: "Genetics" }] : []),
+          ...(canEdit ? [{ id: "history" as TabId, label: "Edit History" }] : []),
+        ].map((tab) => (
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id)}
-            className={`px-4 py-2 text-sm font-medium transition ${
+            className={`px-4 py-2 text-sm font-medium whitespace-nowrap transition focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-gray-900 ${
               activeTab === tab.id
                 ? "border-b-2 border-gray-900 text-gray-900"
                 : "text-gray-500 hover:text-gray-700"
@@ -2043,6 +2055,24 @@ export function DogDetailPage() {
         <div className="bg-white rounded-xl border border-gray-200 p-4">
           <p className="text-gray-500 text-sm">Progeny is available after the dog is approved.</p>
         </div>
+      )}
+      {activeTab === "genetics" && data.canViewGenetics && (
+        <Suspense
+          fallback={
+            <div className="flex justify-center py-8" role="status" aria-label="Loading">
+              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900" />
+            </div>
+          }
+        >
+          <GeneticsTab
+            key={dog.id}
+            dogId={dog.id}
+            dogName={dog.registered_name}
+            approved={dog.status === "approved"}
+            warnings={dnaWarnings?.dogId === dog.id ? dnaWarnings.list : []}
+            onWarnings={(list) => setDnaWarnings({ dogId: dog.id, list })}
+          />
+        </Suspense>
       )}
       {activeTab === "history" && canEdit && id && (
         <EditHistoryTab dogId={id} />
