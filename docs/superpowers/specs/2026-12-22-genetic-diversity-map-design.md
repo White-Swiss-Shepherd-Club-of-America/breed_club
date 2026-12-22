@@ -276,9 +276,10 @@ genotypes from the database, so it needs that environment's `DATABASE_URL`.
 2. Drop markers that are mostly missing or barely vary, and thin those close together.
 3. Find the three directions that separate the founders most (principal component analysis).
 4. Measure how much of each founder's position survives when that founder is left out, and store
-   a correction per axis. Founders help define the axes, so they land farther out than later dogs
+   a correction. Founders help define the axes, so they land farther out than later dogs
    would. Bringing founders in by this amount puts everyone on the same footing. An axis with no
-   real pattern goes flat instead of showing noise as distance.
+   real pattern goes flat instead of showing noise as distance. This is measured before step 5,
+   and turns with the map.
 5. Turn the new map to line up with the previous one, so a rebuild moves dogs as little as possible.
 6. Write one file: markers with averages and weights, corrections, percentiles, share of
    variation, label, founder count. It holds no dog IDs or genotypes, only a one-way checksum of each founder's data so the
