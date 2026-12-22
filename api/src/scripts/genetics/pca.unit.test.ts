@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { Matrix, solve } from "ml-matrix";
 import { encodePair } from "@breed-club/shared/genetics";
 import { syntheticDog, type SyntheticDog } from "../../test/synthetic-dna.js";
-import { alignAxes, fitAxes, leaveOneOut, project, selectMarkers, type Axes } from "./pca.js";
+import {
+  alignAxes,
+  diagonal,
+  fitAxes,
+  leaveOneOut,
+  project,
+  selectMarkers,
+  type Axes,
+  type Matrix3,
+} from "./pca.js";
 import { suggestFounders } from "./founders.js";
 
 /** 40 founders in three groups. */
@@ -27,6 +37,19 @@ const scaledScores = (map: Axes, founderScale: number[]) =>
 function expectClose(actual: Point[], expected: Point[], within = 1e-5) {
   expect(actual).toHaveLength(expected.length);
   actual.forEach((p, i) => p.forEach((v, k) => expect(Math.abs(v - expected[i][k])).toBeLessThan(within)));
+}
+
+/** Each position, as a row vector, times the matrix. */
+const times = (points: Point[], m: Matrix3) =>
+  points.map((p) => [0, 1, 2].map((c) => p[0] * m[c] + p[1] * m[3 + c] + p[2] * m[6 + c]));
+/** The matrix that turns by `degrees` in the plane of two axes. */
+function turnBy(degrees: number, a: number, b: number): Matrix3 {
+  const angle = (degrees * Math.PI) / 180;
+  const m = diagonal([1, 1, 1]);
+  m[a * 3 + a] = m[b * 3 + b] = Math.cos(angle);
+  m[a * 3 + b] = Math.sin(angle);
+  m[b * 3 + a] = -Math.sin(angle);
+  return m;
 }
 
 /** A copy of the founders in which some genotypes are unreadable. */
@@ -192,15 +215,6 @@ describe("leaveOneOut", () => {
     });
   });
 
-  it("measures the axes as they are after alignment", () => {
-    const moved = (p: Point) => [-p[0], p[2], p[1]];
-    const aligned = alignAxes(axes, axes.scores.map(moved));
-    const after = leaveOneOut(dogs, markers, aligned);
-    const { founderScale } = result;
-    expectClose([after.founderScale], [[founderScale[0], founderScale[2], founderScale[1]]]);
-    expect(after.medianError).toBeCloseTo(result.medianError, 5);
-  });
-
   it("agrees with refitting from scratch without each founder", () => {
     const gappy = withGaps(dogs.filter((_, i) => i % 3 === 0));
     const few = markers.filter((_, j) => j % 8 === 0);
@@ -208,7 +222,7 @@ describe("leaveOneOut", () => {
     const placed = gappy.map((left, out) => {
       const rest = <T>(list: T[]) => list.filter((_, i) => i !== out);
       const target = rest(full.scores);
-      const refit = alignAxes(fitAxes(rest(gappy), few), target);
+      const { axes: refit } = alignAxes(fitAxes(rest(gappy), few), [1, 1, 1], target);
       // The refit is centred on the remaining founders, wherever they sit on the full map.
       const origin = center(target);
       return project(left, few, refit).map((v, k) => v + origin[k]);
@@ -248,26 +262,90 @@ describe("leaveOneOut", () => {
 });
 
 describe("alignAxes", () => {
-  /** The same map with the first axis flipped and the other two swapped. */
-  const moved = (p: Point) => [-p[0], p[2], p[1]];
+  const { founderScale } = leaveOneOut(dogs, markers, axes);
+  const shown = scaledScores(axes, founderScale);
+  /** The first axis goes to the second, flipped, the second to the third, the third to the first. */
+  const moved = <T>([a, b, c]: T[]) => [c, a, b] as [T, T, T];
+  const movedPoint = (p: Point) => [p[2], -p[0], p[1]];
   const previous: Axes = {
     ...axes,
-    weights: [axes.weights[0].map((w) => -w), axes.weights[2], axes.weights[1]],
-    scores: axes.scores.map(moved),
-    varianceShare: [axes.varianceShare[0], axes.varianceShare[2], axes.varianceShare[1]],
+    weights: [axes.weights[2], axes.weights[0].map((w) => -w), axes.weights[1]],
+    scores: axes.scores.map(movedPoint),
+    varianceShare: moved(axes.varianceShare),
   };
+  const previousScale = moved(founderScale);
+  const extra = syntheticDog({ seed: 77, group: 1 }).codes;
 
   it("lines a refit up with the previous map", () => {
-    const aligned = alignAxes(previous, axes.scores);
+    const { axes: aligned, founderMatrix } = alignAxes(previous, previousScale, axes.scores);
     expectClose(aligned.scores, axes.scores);
-    const extra = syntheticDog({ seed: 77, group: 1 }).codes;
+    expectClose(founders.map((d) => project(d.codes, markers, aligned)), aligned.scores);
     expectClose([project(extra, markers, aligned)], [project(extra, markers, axes)]);
     expectClose([aligned.varianceShare], [axes.varianceShare]);
+    expectClose(times(aligned.scores, founderMatrix), shown);
   });
 
   it("finds the same rotation wherever the target is centred, and stays on its own center", () => {
     const shifted = axes.scores.map((p) => [p[0] + 3, p[1] - 2, p[2] + 1]);
-    expectClose(alignAxes(previous, shifted).scores, axes.scores);
+    expectClose(alignAxes(previous, previousScale, shifted).axes.scores, axes.scores);
+  });
+
+  it.each([
+    ["45 degrees between axes 2 and 3", turnBy(45, 1, 2)],
+    ["30 degrees between axes 1 and 3", turnBy(30, 0, 2)],
+  ])("turns the founder correction with the map: %s", (name, r) => {
+    const target = times(shown, r);
+    const { axes: aligned, founderMatrix } = alignAxes(axes, founderScale, target);
+    const shownAfter = times(aligned.scores, founderMatrix);
+    expectClose(shownAfter, target);
+    expectClose(founders.map((d) => project(d.codes, markers, aligned)), aligned.scores);
+
+    const gaps = (map: Axes, points: Point[]) =>
+      founderCenters(points).map((middle, group) => {
+        const placed = Array.from({ length: 10 }, (_, i) =>
+          project(syntheticDog({ seed: 5000 + 100 * group + i, group }).codes, markers, map)
+        );
+        return distance(center(placed), middle);
+      });
+    const before = gaps(axes, shown);
+    const after = gaps(aligned, shownAfter);
+    console.log(name, { before, after });
+    after.forEach((gap, group) => expect(gap).toBeLessThan(before[group] + 1e-5));
+  });
+
+  it.each([
+    ["one flat axis", [0.7, 0.6, 0] as const],
+    ["two flat axes", [0.7, 0, 0] as const],
+    ["nothing but flat axes", [0, 0, 0] as const],
+  ])("turns properly with %s", (_, scale) => {
+    const flat = [...scale] as [number, number, number];
+    const target = times(scaledScores(axes, flat), turnBy(40, 0, 1));
+    for (const goal of [target, times(target, turnBy(70, 1, 2))]) {
+      const { axes: aligned, founderMatrix } = alignAxes(axes, flat, goal);
+      // The founders' raw scores span all three axes, so they pin down the turn that was applied.
+      const r = solve(new Matrix(axes.scores), new Matrix(aligned.scores), true);
+      const square = r.transpose().mmul(r).to1DArray();
+      square.forEach((v, i) => expect(Math.abs(v - diagonal([1, 1, 1])[i])).toBeLessThan(1e-9));
+      expectClose(times(aligned.scores, founderMatrix), goal);
+    }
+  });
+
+  it("does not let an axis the founders are not shown on steer the turn", () => {
+    // Something along the first axis of the target that follows only the noise on the third.
+    const target = shown.map((p, i) => [p[0] + 5 * axes.scores[i][2], p[1], p[2]]);
+    const { axes: aligned, founderMatrix } = alignAxes(axes, founderScale, target);
+    expectClose(times(aligned.scores, founderMatrix), shown);
+    expectClose(aligned.scores.map((p) => [p[0], p[1]]), axes.scores.map((p) => [p[0], p[1]]));
+  });
+
+  it("is a diagonal correction for a map that was not aligned", () => {
+    expect(diagonal([0.5, 0.25, 0])).toEqual([0.5, 0, 0, 0, 0.25, 0, 0, 0, 0]);
+  });
+
+  it("needs a target for every founder", () => {
+    for (const target of [axes.scores.slice(1), [...axes.scores, [0, 0, 0]]]) {
+      expect(() => alignAxes(axes, founderScale, target)).toThrow("one target position per founder");
+    }
   });
 });
 

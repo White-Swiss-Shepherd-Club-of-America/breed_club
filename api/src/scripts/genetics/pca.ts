@@ -18,6 +18,8 @@ import { EigenvalueDecomposition, Matrix, SingularValueDecomposition } from "ml-
 import { encodePair, PAIRS } from "@breed-club/shared/genetics";
 
 type Triple = [number, number, number];
+/** Nine numbers, row by row. A row vector times it gives the result. */
+export type Matrix3 = number[];
 
 export interface Axes {
   /** Per marker, the homozygous code (1 to 4) of the counted letter. */
@@ -33,6 +35,8 @@ export interface Axes {
 }
 
 const AUTOSOMES = 38;
+/** Enough to orient a flat axis in `alignAxes`, too little to steer anything else. */
+const NUDGE = 1e-9;
 const MAX_MISSING = 0.05;
 const MIN_RARER = 0.05;
 const MIN_SPACING = 50_000;
@@ -222,16 +226,35 @@ function rotation(from: number[][], to: number[][]): number[][] {
 const turn = (point: number[], r: number[][]): Triple =>
   [0, 1, 2].map((c) => point[0] * r[0][c] + point[1] * r[1][c] + point[2] * r[2][c]) as Triple;
 
+export function diagonal([a, b, c]: Triple): Matrix3 {
+  return [a, 0, 0, 0, b, 0, 0, 0, c];
+}
+
 /**
  * Turns a map to lie as close as possible to `target`, positions of the same founders in the same
- * order. Only rotates or reflects: the result stays centred on its own founders, because `project`
- * and the founder scale from `leaveOneOut` are both measured from that origin.
+ * order: the best rotation or reflection R of the founders as the map shows them (score times
+ * `founderScale`), so that an axis of noise does not steer the turn. Where those say nothing, as
+ * about which way round a flat axis goes, the unscaled scores decide. Only rotates or reflects:
+ * the result stays centred on its own founders, because `project` and the founder correction are
+ * both measured from that origin.
+ *
+ * Scores and weights turn by R. The founder correction becomes R' diag(founderScale) R, which takes
+ * a founder's turned score to its shown position, turned. One number per axis would be wrong once a
+ * strong axis and a weak one are mixed.
  *
  * A rotated axis mixes the old ones, so `varianceShare` becomes the share of the founders' variance
  * lying along each new axis. The three still add up to the same, but need not be in order.
  */
-export function alignAxes(axes: Axes, target: number[][]): Axes {
-  const r = rotation(axes.scores, target);
+export function alignAxes(
+  axes: Axes,
+  founderScale: Triple,
+  target: number[][]
+): { axes: Axes; founderMatrix: Matrix3 } {
+  if (target.length !== axes.scores.length) {
+    throw new Error("alignAxes needs one target position per founder");
+  }
+  const from = axes.scores.map((p) => p.map((v, k) => v * (founderScale[k] + NUDGE)));
+  const r = rotation(from, target);
   const scores = axes.scores.map((p) => turn(p, r));
   const weights = [0, 1, 2].map((c) =>
     axes.weights[0].map(
@@ -247,7 +270,10 @@ export function alignAxes(axes: Axes, target: number[][]): Axes {
   const sum = (numbers: number[]) => numbers.reduce((a, b) => a + b, 0);
   const total = sum(squares(axes.scores)) / sum(axes.varianceShare);
   const varianceShare = squares(scores).map((s) => s / total) as Triple;
-  return { ...axes, weights, scores, varianceShare };
+  const founderMatrix = [0, 1, 2].flatMap((i) =>
+    [0, 1, 2].map((j) => founderScale.reduce((sum, s, k) => sum + r[k][i] * s * r[k][j], 0))
+  );
+  return { axes: { ...axes, weights, scores, varianceShare }, founderMatrix };
 }
 
 function median(numbers: number[]): number {
@@ -262,13 +288,14 @@ function median(numbers: number[]): number {
  *
  * `founderScale` is, per axis, how much of a founder's position survives that: the slope of
  * left-out position on full score, kept within 0 to 1. The map shows founders at their score times
- * this, and every other dog where `project` puts it. An axis with no real structure comes out near
+ * this (times `alignAxes`'s `founderMatrix` once turned), and every other dog where `project` puts
+ * it. An axis with no real structure comes out near
  * 0, so the founders go flat on it. `medianError` is the typical distance from a founder's scaled
  * score to its left-out position, relative to the typical left-out distance from the center; it
  * throws if that typical distance is 0, as then there is nothing to measure against.
  *
- * `axes` must have been fitted to these dogs and markers, and already aligned if they are going to
- * be, since the scale belongs to the axes as they are. A refit's dogs-by-dogs matrix is worked
+ * `axes` must be as `fitAxes` gave them for these dogs and markers, before any alignment: one number
+ * per axis only holds on the fit's own axes. A refit's dogs-by-dogs matrix is worked
  * out from the full one, by correcting for how the means move, not from the genotypes again.
  */
 export function leaveOneOut(
