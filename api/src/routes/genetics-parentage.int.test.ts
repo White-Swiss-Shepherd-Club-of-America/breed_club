@@ -6,7 +6,9 @@
  */
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
 import {
   CONSENT_VERSION,
   encodeChromPos,
@@ -26,6 +28,7 @@ import {
   parentageChecks,
 } from "../db/schema.js";
 import * as parentage from "../lib/genetics/parentage.js";
+import { rebuildCore } from "../lib/genetics/store.js";
 import { createTestAuth } from "../test/auth.js";
 import { createFakeBucket } from "../test/bucket.js";
 import { getTestDb, lockDnaTables, TEST_DATABASE_URL } from "../test/db.js";
@@ -80,7 +83,6 @@ interface Listed {
   trioPct: number | null;
   outcome: string | null;
   note: string | null;
-  fits: { id: string; name: string }[];
 }
 
 describe.skipIf(!hasDb)("parent checks", () => {
@@ -181,6 +183,14 @@ describe.skipIf(!hasDb)("parent checks", () => {
 
   const patch = (id: string, body: unknown, who: Who = "viewer") =>
     call("PATCH", `/parentage/${id}`, who, body);
+
+  const fitsRequest = (id: string, who?: Who) => call("GET", `/parentage/${id}/fits`, who);
+  async function fitsOf(id: string) {
+    const res = await fitsRequest(id, "viewer");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    return ((await res.json()) as { fits: { id: string; name: string }[] }).fits.map((f) => f.id);
+  }
 
   const storedChecks = (dogId: string) =>
     db.select().from(parentageChecks).where(eq(parentageChecks.dog_id, dogId));
@@ -296,9 +306,9 @@ describe.skipIf(!hasDb)("parent checks", () => {
           trioPct: null,
           outcome: null,
           note: null,
-          fits: [{ id: sire, name: expect.any(String) }],
         },
       ]);
+      expect(await fitsOf(checks[0].id)).toEqual([sire]);
       expect(checks[0].oppositePct).toBeGreaterThan(0.3);
     });
 
@@ -316,7 +326,8 @@ describe.skipIf(!hasDb)("parent checks", () => {
       for (const who of ["stranger", "owner", undefined] as const) {
         const list = await call("GET", "/parentage", who);
         const change = await call("PATCH", `/parentage/${check.id}`, who, { outcome: "unresolved" });
-        for (const res of [list, change]) {
+        const fits = await fitsRequest(check.id, who);
+        for (const res of [list, change, fits]) {
           expect(res.status).toBe(403);
           expect(res.headers.get("Cache-Control")).toBe("private, no-store");
         }
@@ -434,7 +445,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
       await upload(dam, damDna);
       expect(await statuses(pup)).toEqual({ sire: "mismatch", dam: "consistent" });
       const [after] = await review();
-      expect(after).toMatchObject({ id: check.id, outcome: "unresolved", note: "asked", fits: [] });
+      expect(after).toMatchObject({ id: check.id, outcome: "unresolved", note: "asked" });
       expect(after.trioPct).not.toBeNull();
     });
   });
@@ -451,20 +462,22 @@ describe.skipIf(!hasDb)("parent checks", () => {
         expect(owner).not.toContain(secret);
       }
       const [listed] = await review();
-      expect(listed).toMatchObject({ outcome: "wrong_pedigree", note: "private remark", fits: [] });
+      expect(listed).toMatchObject({ outcome: "wrong_pedigree", note: "private remark" });
+      expect(listed).not.toHaveProperty("fits");
+      // Candidates can still be looked up once reviewed.
+      expect(await fitsOf(check.id)).toEqual([sire]);
       const [stored] = await storedChecks(pup);
       expect(stored.reviewed_by).toBe(memberId.viewer);
       expect(stored.reviewed_at).toBeInstanceOf(Date);
     });
 
-    it("reopens a review, bringing the candidates back", async () => {
+    it("reopens a review", async () => {
       const { pup } = await wrongSire();
       const [check] = await review();
       await patch(check.id, { outcome: "unresolved", note: "waiting" });
       expect((await patch(check.id, { outcome: null })).status).toBe(200);
       const [listed] = await review();
       expect(listed).toMatchObject({ outcome: null, note: "waiting" });
-      expect(listed.fits).toHaveLength(1);
       expect((await storedChecks(pup))[0]).toMatchObject({ reviewed_by: null, reviewed_at: null });
     });
 
@@ -490,12 +503,14 @@ describe.skipIf(!hasDb)("parent checks", () => {
       const [check] = await review();
       await relist(pup, { sire_id: sire });
       const body = { outcome: "unresolved" };
-      expect((await patch(check.id, body)).status).toBe(404);
-      expect((await patch(randomUUID(), body)).status).toBe(404);
-      expect((await patch("not-a-uuid", body)).status).toBe(404);
+      for (const id of [check.id, randomUUID(), "not-a-uuid"]) {
+        expect((await patch(id, body)).status).toBe(404);
+        expect((await fitsRequest(id, "viewer")).status).toBe(404);
+      }
       await relist(pup, { sire_id: check.parent.id });
       await db.update(dogs).set({ club_id: otherClubId }).where(eq(dogs.id, pup));
       expect((await patch(check.id, body)).status).toBe(404);
+      expect((await fitsRequest(check.id, "viewer")).status).toBe(404);
       expect(await review()).toEqual([]);
       expect((await storedChecks(pup))[0].outcome).toBeNull();
     });
@@ -525,7 +540,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
   });
 
   describe("candidates", () => {
-    const fits = async () => (await review())[0].fits.map((f) => f.id);
+    const fits = async () => fitsOf((await review())[0].id);
 
     it("leaves out a dog registered as the wrong sex", async () => {
       await wrongSire({ sex: "female" });
@@ -550,7 +565,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
       expect(await fits()).toEqual([sire]);
       // As the listed dam, the true sire's DNA is not offered either.
       await relist(pup, { dam_id: sire });
-      const offered = (await review()).flatMap((c) => c.fits.map((f) => f.id));
+      const offered = (await Promise.all((await review()).map((c) => fitsOf(c.id)))).flat();
       expect(offered).not.toContain(sire);
       expect(offered).not.toContain(offspring);
     });
@@ -560,6 +575,138 @@ describe.skipIf(!hasDb)("parent checks", () => {
       // With another brother listed, the first one is free to be offered, and is not.
       await relist(pup, { sire_id: await dogWith(littermates(20)) });
       expect(await fits()).toEqual([sire]);
+    });
+  });
+
+  describe("after the core list changes", () => {
+    it("rechecks a pair that a bad smaller list left undecided", async () => {
+      const brother = await dogWith(brotherDna);
+      const pup = await dogWith(pupDna);
+      // Fewer than 10,000 on chromosomes 1 to 38, yet the smallest list on file.
+      const bad = await dogWith(syntheticDog({ seed: 30, markers: 10_000 }));
+      await rebuildCore(db, clubId, { limit: 10 });
+      // Listed only now, so the pair is first compared on the bad list.
+      await relist(pup, { sire_id: brother });
+      expect(await statuses(pup)).toEqual({ sire: "insufficient" });
+      expect(await review()).toEqual([]);
+
+      expect((await call("DELETE", `/dogs/${bad}`, "admin")).status).toBe(204);
+      await rebuildCore(db, clubId, { limit: 10 });
+      expect((await review()).map((c) => [c.dog.id, c.verdict])).toEqual([[pup, "mismatch"]]);
+    });
+  });
+
+  describe("a rebuild during a comparison", () => {
+    it("stores nothing made from the old core genotypes", async () => {
+      const sire = await dogWith(sireDna);
+      const pup = await dogWith(pupDna);
+      const other = await dogWith(pupOf(LARGE));
+      await relist(pup, { sire_id: sire });
+      const genotypes = new parentage.GenotypeCache();
+      await genotypes.load(db, [pup, sire]);
+      const [{ marker_list_id }] = await db
+        .select()
+        .from(dogGenotypes)
+        .where(eq(dogGenotypes.dog_id, other));
+      await db
+        .update(dogGenotypes)
+        .set({ core_list_id: marker_list_id })
+        .where(inArray(dogGenotypes.dog_id, [pup, sire]));
+      expect(await parentage.runNeededParentChecks(db, clubId, { limit: 5, genotypes })).toBe(0);
+      expect(await storedChecks(pup)).toEqual([]);
+    });
+  });
+
+  describe("odd pedigrees", () => {
+    it("calls both unclear when one dog is listed as sire and dam", async () => {
+      const sire = await dogWith(sireDna);
+      const pup = await dogWith(pupDna, { sire_id: sire, dam_id: sire });
+      expect(await statuses(pup)).toEqual({ sire: "unclear", dam: "unclear" });
+      expect(await review()).toHaveLength(2);
+    });
+
+    it("treats a parent recorded in another club as not listed", async () => {
+      const brother = await dogWith(brotherDna);
+      await db.update(dogs).set({ club_id: otherClubId }).where(eq(dogs.id, brother));
+      const pup = await dogWith(pupDna, { sire_id: brother });
+      expect(await parents(pup)).toEqual([]);
+      expect(await review()).toEqual([]);
+      expect(await storedChecks(pup)).toEqual([]);
+    });
+  });
+
+  /**
+   * Holds the dog's lock and makes `change`, then starts `request` and commits
+   * once the request is waiting on this transaction.
+   */
+  async function whileDogLocked<T>(
+    dogId: string,
+    request: () => T | Promise<T>,
+    change: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<unknown>
+  ): Promise<T> {
+    const other = postgres(TEST_DATABASE_URL, { max: 1 });
+    let pending!: Promise<T>;
+    await (drizzle(other) as unknown as typeof db).transaction(async (tx) => {
+      await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, dogId)).for("update");
+      await change(tx);
+      const [{ pid }] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+      pending = Promise.resolve(request());
+      await vi.waitFor(async () => {
+        const blocked = await db.execute(
+          sql`SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`
+        );
+        expect(blocked.length).toBeGreaterThan(0);
+      });
+    });
+    await other.end();
+    return pending;
+  }
+
+  describe("concurrency", () => {
+    it("accepts a review sent while the check is being rewritten", async () => {
+      const { pup } = await wrongSire();
+      const [check] = await review();
+      const res = await whileDogLocked(
+        pup,
+        () => patch(check.id, { outcome: "unresolved" }),
+        async (tx) => {
+          const [row] = await tx
+            .delete(parentageChecks)
+            .where(eq(parentageChecks.id, check.id))
+            .returning();
+          await tx.insert(parentageChecks).values(row);
+        }
+      );
+      expect(res.status).toBe(200);
+      expect((await storedChecks(pup))[0].outcome).toBe("unresolved");
+    });
+
+    it("keeps one row per pair, and the review, when two runs overlap", async () => {
+      const { pup } = await wrongSire();
+      const dam = await newDog();
+      await relist(pup, { dam_id: dam });
+      const [check] = await review();
+      await patch(check.id, { outcome: "unresolved", note: "asked" });
+      broken.checks = true;
+      await upload(dam, damDna);
+      broken.checks = false;
+
+      // The test connection pool holds one connection, so each run gets its own.
+      const connections = [1, 2].map(() => postgres(TEST_DATABASE_URL, { max: 1 }));
+      await Promise.all(
+        connections.map((client) =>
+          parentage.runNeededParentChecks(drizzle(client) as never, clubId, { limit: 5 })
+        )
+      );
+      await Promise.all(connections.map((client) => client.end()));
+
+      const rows = await storedChecks(pup);
+      expect(rows.map((r) => r.role).sort()).toEqual(["dam", "sire"]);
+      expect(rows.find((r) => r.role === "sire")).toMatchObject({
+        id: check.id,
+        outcome: "unresolved",
+        note: "asked",
+      });
     });
   });
 
@@ -593,6 +740,33 @@ describe.skipIf(!hasDb)("parent checks", () => {
       expect(await review()).toEqual([]);
       expect(log).toHaveBeenCalled();
       log.mockRestore();
+    });
+
+    it("does not let a dog whose check always fails use up every run", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const sire = await dogWith(sireDna);
+      const pups = [await dogWith(pupDna), await dogWith(pupDna)].sort();
+      for (const pup of pups) await relist(pup, { sire_id: sire });
+      // Dogs are otherwise taken in id order, so fail the first one.
+      const name = `fail_check_${nonce}`;
+      await db.execute(
+        sql.raw(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS
+          $$ BEGIN RAISE EXCEPTION 'synthetic failure'; END $$`)
+      );
+      await db.execute(
+        sql.raw(`CREATE TRIGGER ${name} BEFORE INSERT ON parentage_checks FOR EACH ROW
+          WHEN (NEW.dog_id = '${pups[0]}') EXECUTE FUNCTION ${name}()`)
+      );
+      try {
+        // Each run picks one of the two at random: forty misses will not happen.
+        for (let run = 0; run < 40 && !(await storedChecks(pups[1])).length; run++) {
+          await parentage.runNeededParentChecks(db, clubId, { limit: 1 });
+        }
+      } finally {
+        await db.execute(sql.raw(`DROP FUNCTION ${name}() CASCADE`));
+        log.mockRestore();
+      }
+      expect(await storedChecks(pups[1])).toHaveLength(1);
     });
 
     it("stops at the limit, counting dogs checked", async () => {

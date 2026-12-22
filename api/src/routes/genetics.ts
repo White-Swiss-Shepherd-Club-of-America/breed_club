@@ -8,6 +8,7 @@
  * - GET    /dogs/:id/original      — download the file (owner, admin)
  * - DELETE /dogs/:id               — remove the DNA (owner, admin)
  * - GET    /parentage              — listed parents the DNA disagrees with (genetics:view_all)
+ * - GET    /parentage/:id/fits     — dogs that could be that parent instead (genetics:view_all)
  * - PATCH  /parentage/:id          — record the club's review (genetics:view_all)
  *
  * To anyone without the access a route needs, a dog looks like one that does not
@@ -32,7 +33,7 @@ import { checkUpload } from "../lib/genetics/check-upload.js";
 import { storeUpload } from "../lib/genetics/upload.js";
 import { deleteDogDna } from "../lib/genetics/store.js";
 import {
-  GenotypeCache,
+  findFits,
   getParentStatuses,
   listParentChecks,
   reviewParentCheck,
@@ -82,9 +83,9 @@ async function dogFor(c: AppContext, allowed: typeof canViewDogGenetics) {
 }
 
 /** Brings parent checks up to date. A failure never fails the request. */
-const checkParents = (c: AppContext, opts: { dogId?: string; genotypes?: GenotypeCache } = {}) =>
+const checkParents = (c: AppContext, dogId?: string) =>
   runNeededParentChecks(c.get("db"), c.get("clubId"), {
-    ...opts,
+    dogId,
     limit: CHECKS_PER_REQUEST,
   }).catch((err) => console.error("parent checks failed", err));
 
@@ -157,13 +158,13 @@ geneticsRoutes.post("/dogs/:id/dna", requireLevel(10), async (c) => {
     { env: c.env, db, auth, clubId: c.get("clubId"), dogId: dog.id },
     await checkUpload(db, form, dog.id)
   );
-  await checkParents(c, { dogId: dog.id });
+  await checkParents(c, dog.id);
   return c.json({ warnings }, 201);
 });
 
 geneticsRoutes.get("/dogs/:id", requireLevel(10), async (c) => {
   const { auth, dog } = await dogFor(c, canViewDogGenetics);
-  await checkParents(c, { dogId: dog.id });
+  await checkParents(c, dog.id);
   return view(c, dog.id, canManageDogGenetics(auth, dog));
 });
 
@@ -233,14 +234,23 @@ geneticsRoutes.delete("/dogs/:id", requireLevel(10), async (c) => {
 });
 
 geneticsRoutes.get("/parentage", requirePermission("genetics:view_all"), async (c) => {
-  const genotypes = new GenotypeCache();
-  await checkParents(c, { genotypes });
-  return c.json({ checks: await listParentChecks(c.get("db"), c.get("clubId"), genotypes) });
+  await checkParents(c);
+  return c.json({ checks: await listParentChecks(c.get("db"), c.get("clubId")) });
+});
+
+/** A check id from the path, if it could be one. */
+const checkId = (c: AppContext) => {
+  const id = c.req.param("id")!;
+  if (!UUID.test(id)) throw notFound("Parent check");
+  return id;
+};
+
+geneticsRoutes.get("/parentage/:id/fits", requirePermission("genetics:view_all"), async (c) => {
+  return c.json({ fits: await findFits(c.get("db"), c.get("clubId"), checkId(c)) });
 });
 
 geneticsRoutes.patch("/parentage/:id", requirePermission("genetics:view_all"), async (c) => {
-  const id = c.req.param("id");
-  if (!UUID.test(id)) throw notFound("Parent check");
+  const id = checkId(c);
   const body = await c.req.json().catch(() => {
     throw badRequest("Expected JSON");
   });

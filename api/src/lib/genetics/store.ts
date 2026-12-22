@@ -156,6 +156,9 @@ export async function rebuildCore(
       const figures = computeFigures(codes, core.chrom, core.pos);
 
       await db.transaction(async (tx) => {
+        // Parent checks lock the dogs they compare, so none can store a result made
+        // from the old core genotypes after the delete below.
+        await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, dogId)).for("update");
         // The hash check skips a dog whose file was replaced in the meantime.
         const updated = await tx
           .update(dogGenotypes)
@@ -168,6 +171,16 @@ export async function rebuildCore(
           .where(and(eq(dogGenotypes.dog_id, dogId), eq(dogGenotypes.genotype_hash, row.hash)))
           .returning({ id: dogGenotypes.id });
         if (!updated.length) return;
+        // Too few markers on the old list may be enough on this one, and the
+        // unchanged hashes would otherwise keep the old verdict current.
+        await tx
+          .delete(parentageChecks)
+          .where(
+            and(
+              eq(parentageChecks.verdict, "insufficient"),
+              or(eq(parentageChecks.dog_id, dogId), eq(parentageChecks.parent_id, dogId))
+            )
+          );
         await tx
           .update(dogGeneticResults)
           .set(resultValues(figures))

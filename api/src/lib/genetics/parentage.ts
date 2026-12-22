@@ -198,6 +198,15 @@ export class GenotypeCache {
   }
 }
 
+/** In random order, so that dogs whose check always fails cannot use up every run. */
+function shuffle<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+
 /** Compares a dog with its listed parents and stores the result. Returns 1 if stored. */
 async function checkChild(db: Database, child: Child, cache: GenotypeCache): Promise<number> {
   const dog = cache.get(child.id);
@@ -232,15 +241,20 @@ async function checkChild(db: Database, child: Child, cache: GenotypeCache): Pro
       .orderBy(asc(dogs.id))
       .for("update");
 
-    // Store nothing if the pedigree or any genotype changed while comparing.
+    // Store nothing if the pedigree, a genotype or the core list changed while comparing.
     const [now] = await loadChildren(tx, eq(dogs.id, child.id));
     const unchanged =
       now &&
       now.dna.hash === dog.hash &&
+      now.dna.coreListId === dog.coreListId &&
       hasTrio(now) === (trio !== null) &&
       pairs.every((pair) =>
         now.parents.some(
-          (p) => p.role === pair.role && p.id === pair.id && p.dna?.hash === pair.hash
+          (p) =>
+            p.role === pair.role &&
+            p.id === pair.id &&
+            p.dna?.hash === pair.hash &&
+            p.dna.coreListId === pair.coreListId
         )
       );
     if (!unchanged) return 0;
@@ -303,8 +317,7 @@ export async function runNeededParentChecks(
       dogId ? or(eq(dogs.id, dogId), eq(dogs.sire_id, dogId), eq(dogs.dam_id, dogId)) : undefined
     )
   );
-  const needed = children
-    .filter(needsCheck)
+  const needed = shuffle(children.filter(needsCheck))
     .sort((a, b) => Number(b.id === dogId) - Number(a.id === dogId))
     .slice(0, limit);
 
@@ -338,11 +351,6 @@ export async function getParentStatuses(db: Database, dogId: string): Promise<Pa
   });
 }
 
-interface Candidate {
-  id: string;
-  name: string;
-}
-
 export interface ListedCheck {
   id: string;
   dog: { id: string; name: string };
@@ -353,20 +361,64 @@ export interface ListedCheck {
   trioPct: number | null;
   outcome: string | null;
   note: string | null;
-  fits: Candidate[];
+}
+
+/** Current checks the club should look at, mismatches first. */
+export async function listParentChecks(db: Database, clubId: string): Promise<ListedCheck[]> {
+  const flagged = db
+    .select({ id: parentageChecks.dog_id })
+    .from(parentageChecks)
+    .where(inArray(parentageChecks.verdict, ["mismatch", "unclear"]));
+  const children = await loadChildren(db, and(eq(dogs.club_id, clubId), inArray(dogs.id, flagged)));
+
+  const listed = children.flatMap((child) =>
+    child.parents.flatMap((parent): ListedCheck[] => {
+      const row = currentCheck(child, parent);
+      if (!row || (row.verdict !== "mismatch" && row.verdict !== "unclear")) return [];
+      return [
+        {
+          id: row.id,
+          dog: { id: child.id, name: child.name },
+          parent: { id: parent.id, name: parent.name },
+          role: parent.role,
+          verdict: row.verdict,
+          oppositePct: row.opposite_pct,
+          trioPct: row.trio_pct,
+          outcome: row.outcome,
+          note: row.note,
+        },
+      ];
+    })
+  );
+  const rank = (check: ListedCheck) => (check.verdict === "mismatch" ? 0 : 1);
+  return listed.sort((a, b) => rank(a) - rank(b) || a.dog.name.localeCompare(b.dog.name));
+}
+
+/** The pair behind a current check of this club's dog, or 404. */
+async function findCurrent(db: Database, clubId: string, checkId: string) {
+  const [row] = await db
+    .select({ dogId: parentageChecks.dog_id })
+    .from(parentageChecks)
+    .where(eq(parentageChecks.id, checkId));
+  const [child] = row
+    ? await loadChildren(db, and(eq(dogs.id, row.dogId), eq(dogs.club_id, clubId)))
+    : [];
+  const parent = child?.parents.find((p) => currentCheck(child, p)?.id === checkId);
+  if (!parent) throw notFound("Parent check");
+  return { child, parent };
 }
 
 /**
- * For each unreviewed check, dogs whose DNA could be the parent instead. The
- * fingerprints narrow the club down; a full comparison confirms each one.
+ * Dogs whose DNA could be the parent instead of the one listed. Fingerprints
+ * narrow the club down; a full comparison confirms each one. One check at a time,
+ * as each candidate costs a full comparison.
  */
-async function addFits(
+export async function findFits(
   db: Database,
   clubId: string,
-  open: { child: Child; check: ListedCheck }[],
-  cache: GenotypeCache
-): Promise<void> {
-  if (!open.length) return;
+  checkId: string
+): Promise<{ id: string; name: string }[]> {
+  const { child, parent } = await findCurrent(db, clubId, checkId);
   const pool = await db
     .select({
       id: dogs.id,
@@ -375,113 +427,50 @@ async function addFits(
       born: dogs.date_of_birth,
       sireId: dogs.sire_id,
       damId: dogs.dam_id,
-      coreListId: dogGenotypes.core_list_id,
       fingerprint: dogGenotypes.fingerprint,
     })
     .from(dogGenotypes)
     .innerJoin(dogs, eq(dogs.id, dogGenotypes.dog_id))
-    .where(eq(dogs.club_id, clubId));
+    .where(and(eq(dogs.club_id, clubId), eq(dogGenotypes.core_list_id, child.dna.coreListId)));
 
-  const prints = new Map(
-    pool.map((dog) => [dog.id, unpack(dog.fingerprint, dog.fingerprint.length * 2)])
-  );
+  const own = pool.find((dog) => dog.id === child.id);
+  // Its DNA was removed or moved to another list since the check was read.
+  if (!own) return [];
+  const mine = unpack(own.fingerprint, FINGERPRINT_MARKERS);
   // Fingerprints hold autosomal markers only, so any autosome number will do.
   const autosomal = new Uint8Array(FINGERPRINT_MARKERS).fill(1);
+  const listed = new Set(child.parents.map((p) => p.id));
+  const wrongSex = parent.role === "sire" ? "female" : "male";
 
-  const shortlists = open.map(({ child, check }) => {
-    // Missing only if its DNA was removed since the checks were read.
-    const mine = prints.get(child.id);
-    const listed = new Set(child.parents.map((p) => p.id));
-    const wrongSex = check.role === "sire" ? "female" : "male";
-    const candidates = pool
-      .flatMap((dog) => {
-        if (!mine || dog.id === child.id || listed.has(dog.id)) return [];
-        if (dog.coreListId !== child.dna.coreListId) return [];
-        if (dog.sireId === child.id || dog.damId === child.id) return [];
-        if (dog.sex === wrongSex) return [];
-        if (dog.born && child.born && dog.born >= child.born) return [];
-        const { compared, sharedPct, oppositePct } = compareDogs(
-          mine,
-          prints.get(dog.id)!,
-          autosomal
-        );
-        const opposite = Math.round((oppositePct * compared) / 100);
-        if (opposite > MAX_FINGERPRINT_OPPOSITE || sharedPct >= DUPLICATE_SHARED_PCT) return [];
-        return [{ id: dog.id, name: dog.name, opposite }];
-      })
-      .sort((a, b) => a.opposite - b.opposite)
-      .slice(0, MAX_FIT_CANDIDATES);
-    return { child, check, candidates };
-  });
-
-  await cache.load(
-    db,
-    shortlists.flatMap(({ child, candidates }) =>
-      candidates.length ? [child.id, ...candidates.map((c) => c.id)] : []
-    )
-  );
-  for (const { child, check, candidates } of shortlists) {
-    for (const { id, name } of candidates) {
-      const mine = cache.get(child.id);
-      const theirs = cache.get(id);
-      if (!mine || !theirs || theirs.coreListId !== mine.coreListId) continue;
-      const comparison = compareDogs(
-        mine.codes,
-        theirs.codes,
-        await cache.chrom(db, mine.coreListId)
-      );
-      if (
-        parentVerdict(comparison) === "consistent" &&
-        comparison.sharedPct < DUPLICATE_SHARED_PCT
-      ) {
-        check.fits.push({ id, name });
-      }
-    }
-  }
-}
-
-/** Current checks the club should look at, mismatches first. */
-export async function listParentChecks(
-  db: Database,
-  clubId: string,
-  cache = new GenotypeCache()
-): Promise<ListedCheck[]> {
-  const flagged = db
-    .select({ id: parentageChecks.dog_id })
-    .from(parentageChecks)
-    .where(inArray(parentageChecks.verdict, ["mismatch", "unclear"]));
-  const children = await loadChildren(db, and(eq(dogs.club_id, clubId), inArray(dogs.id, flagged)));
-
-  const listed = children.flatMap((child) =>
-    child.parents.flatMap((parent) => {
-      const row = currentCheck(child, parent);
-      if (!row || (row.verdict !== "mismatch" && row.verdict !== "unclear")) return [];
-      const check: ListedCheck = {
-        id: row.id,
-        dog: { id: child.id, name: child.name },
-        parent: { id: parent.id, name: parent.name },
-        role: parent.role,
-        verdict: row.verdict,
-        oppositePct: row.opposite_pct,
-        trioPct: row.trio_pct,
-        outcome: row.outcome,
-        note: row.note,
-        fits: [],
-      };
-      return [{ child, check }];
+  const candidates = pool
+    .flatMap((dog) => {
+      if (dog.id === child.id || listed.has(dog.id)) return [];
+      if (dog.sireId === child.id || dog.damId === child.id) return [];
+      if (dog.sex === wrongSex) return [];
+      if (dog.born && child.born && dog.born >= child.born) return [];
+      const theirs = unpack(dog.fingerprint, FINGERPRINT_MARKERS);
+      const { compared, sharedPct, oppositePct } = compareDogs(mine, theirs, autosomal);
+      const opposite = Math.round((oppositePct * compared) / 100);
+      if (opposite > MAX_FINGERPRINT_OPPOSITE || sharedPct >= DUPLICATE_SHARED_PCT) return [];
+      return [{ id: dog.id, name: dog.name, opposite }];
     })
-  );
-  await addFits(
-    db,
-    clubId,
-    listed.filter(({ check }) => check.outcome === null),
-    cache
-  );
+    .sort((a, b) => a.opposite - b.opposite)
+    .slice(0, MAX_FIT_CANDIDATES);
+  if (!candidates.length) return [];
 
-  const rank = (check: ListedCheck) => (check.verdict === "mismatch" ? 0 : 1);
-  return listed
-    .map(({ check }) => check)
-    .sort((a, b) => rank(a) - rank(b) || a.dog.name.localeCompare(b.dog.name));
+  const cache = new GenotypeCache();
+  await cache.load(db, [child.id, ...candidates.map((c) => c.id)]);
+  const dna = cache.get(child.id);
+  if (!dna) return [];
+  const chrom = await cache.chrom(db, dna.coreListId);
+  return candidates.flatMap(({ id, name }) => {
+    const theirs = cache.get(id);
+    if (theirs?.coreListId !== dna.coreListId) return [];
+    const comparison = compareDogs(dna.codes, theirs.codes, chrom);
+    const fits =
+      parentVerdict(comparison) === "consistent" && comparison.sharedPct < DUPLICATE_SHARED_PCT;
+    return fits ? [{ id, name }] : [];
+  });
 }
 
 /** Records, changes or (with a null outcome) reopens the review of a current check. */
@@ -492,26 +481,25 @@ export async function reviewParentCheck(
   checkId: string,
   review: { outcome: Outcome | null; note?: string }
 ): Promise<void> {
-  const [row] = await db
-    .select({ dogId: parentageChecks.dog_id })
-    .from(parentageChecks)
-    .where(eq(parentageChecks.id, checkId));
-  const [child] = row
-    ? await loadChildren(db, and(eq(dogs.id, row.dogId), eq(dogs.club_id, clubId)))
-    : [];
-  const current = child?.parents.some((parent) => currentCheck(child, parent)?.id === checkId);
-  if (!current) throw notFound("Parent check");
-
-  const [updated] = await db
-    .update(parentageChecks)
-    .set({
-      outcome: review.outcome,
-      ...(review.note === undefined ? {} : { note: review.note || null }),
-      reviewed_by: review.outcome ? memberId : null,
-      reviewed_at: review.outcome ? new Date() : null,
-    })
-    .where(eq(parentageChecks.id, checkId))
-    .returning({ id: parentageChecks.id });
-  // Recomputed a moment ago.
-  if (!updated) throw notFound("Parent check");
+  await db.transaction(async (tx) => {
+    // Recomputing takes the dog's lock too, so the check cannot be rewritten
+    // between being found current and being updated.
+    const [row] = await tx
+      .select({ dogId: parentageChecks.dog_id })
+      .from(parentageChecks)
+      .where(eq(parentageChecks.id, checkId));
+    if (row) {
+      await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, row.dogId)).for("update");
+    }
+    await findCurrent(tx, clubId, checkId);
+    await tx
+      .update(parentageChecks)
+      .set({
+        outcome: review.outcome,
+        ...(review.note === undefined ? {} : { note: review.note || null }),
+        reviewed_by: review.outcome ? memberId : null,
+        reviewed_at: review.outcome ? new Date() : null,
+      })
+      .where(eq(parentageChecks.id, checkId));
+  });
 }
