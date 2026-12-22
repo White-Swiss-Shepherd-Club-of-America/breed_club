@@ -285,6 +285,14 @@ genotypes from the database, so it needs that environment's `DATABASE_URL`.
    variation, label, founder count. It holds no dog IDs or genotypes, only a one-way checksum of each founder's data so the
    app knows which dogs the correction in step 4 applies to.
 
+**Known limit:** relatives of founders inherit some of what made the founders land too far out, but
+they do not get the founders' correction. With synthetic dogs, unrelated newcomers landed as far from
+the center as founders are shown (0.20 against 0.19), pups of one founder at 0.24 and pups of two at
+0.27, about 40% too far. The direction is right; the distance is not. The page must say that
+distances are approximate and point to Compare, which uses every core marker. A correction by
+relatedness to each founder can be added without changing the map file or the database. Decide when
+the first real founding group exists, by measuring it on real relatives.
+
 It refuses fewer than 30 founders unless told the map is preliminary. **[call]** 30 and 50 are
 working rules, not scientific thresholds; the left-out results show whether a map is stable.
 
