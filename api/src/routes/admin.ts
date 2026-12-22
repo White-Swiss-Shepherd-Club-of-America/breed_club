@@ -49,6 +49,8 @@ import {
 import { createMembershipTierSchema, updateMembershipTierSchema } from "@breed-club/shared";
 import { notFound, badRequest, forbidden } from "../lib/errors.js";
 import { logDogAudit, logDogDeletion, logClearanceDeletion } from "../lib/audit.js";
+import { canViewDogGenetics } from "../lib/genetics/access.js";
+import { deleteDogDna } from "../lib/genetics/store.js";
 import { resolvePedigreeTree, findOrCreateHistoricalStub } from "../lib/pedigree.js";
 import { recomputeHealthRating, recomputeAllClubRatings } from "../lib/rating.js";
 import { refreshHealthStatisticsCache } from "../lib/compute-health-stats.js";
@@ -448,6 +450,9 @@ adminRoutes.delete("/dogs/:id", requireLevel(100), async (c) => {
   }
 
   await db.transaction(async (tx) => {
+    // Files go first: if storage fails, the dog and its DNA rows stay.
+    await deleteDogDna(c.env, tx, dog.id);
+
     // Nullify litter references
     await tx.update(litters).set({ sire_id: null }).where(eq(litters.sire_id, id));
     await tx.update(litters).set({ dam_id: null }).where(eq(litters.dam_id, id));
@@ -577,7 +582,7 @@ adminRoutes.get("/dogs/:id/audit-log", requirePermission("dogs:edit"), async (c)
 
   const dog = await db.query.dogs.findFirst({
     where: and(eq(dogs.id, id), eq(dogs.club_id, clubId)),
-    columns: { id: true },
+    columns: { id: true, owner_id: true },
   });
 
   if (!dog) {
@@ -596,7 +601,11 @@ adminRoutes.get("/dogs/:id/audit-log", requirePermission("dogs:edit"), async (c)
     },
   });
 
-  const data = logs.map((log) => ({
+  // DNA entries would show that a dog has DNA, which dogs:edit does not allow.
+  const showDna = canViewDogGenetics(c.get("auth")!, dog);
+  const visible = logs.filter((log) => showDna || !log.action.startsWith("dna_"));
+
+  const data = visible.map((log) => ({
     id: log.id,
     dog_id: log.dog_id,
     member_id: log.member_id,

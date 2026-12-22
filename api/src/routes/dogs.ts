@@ -22,6 +22,8 @@ import { requireLevel } from "../middleware/rbac.js";
 import { dogs, dogMicrochips, dogRegistrations, dogOwnershipTransfers, contacts, organizations, dogHealthClearances, healthTestTypes, clubs } from "../db/schema.js";
 import { notFound, badRequest, forbidden, conflict } from "../lib/errors.js";
 import { isDogOwner } from "../lib/ownership.js";
+import { canViewDogGenetics } from "../lib/genetics/access.js";
+import { deleteDogDna } from "../lib/genetics/store.js";
 import { resolvePedigreeTree, findOrCreateHistoricalStub } from "../lib/pedigree.js";
 import { createLLMProvider, getModelConfig } from "../lib/llm/index.js";
 import { classifyRegDoc } from "../lib/extraction/reg-classifier.js";
@@ -574,7 +576,15 @@ dogRoutes.get("/:id", requireLevel(10), async (c) => {
     },
   });
 
-  return c.json({ dog, canManageClearances, pendingTransfer: pendingTransfer ?? null });
+  // Whether to offer the genetics tab. Says nothing about whether DNA is on file.
+  const canViewGenetics = auth ? canViewDogGenetics(auth, dog) : false;
+
+  return c.json({
+    dog,
+    canManageClearances,
+    canViewGenetics,
+    pendingTransfer: pendingTransfer ?? null,
+  });
 });
 
 /**
@@ -709,7 +719,10 @@ dogRoutes.delete("/:id", requireLevel(10), async (c) => {
     throw conflict("Only pending dogs can be deleted");
   }
 
-  await db.delete(dogs).where(eq(dogs.id, id));
+  await db.transaction(async (tx) => {
+    await deleteDogDna(c.env, tx, existing.id);
+    await tx.delete(dogs).where(eq(dogs.id, id));
+  });
 
   return c.json({ success: true });
 });

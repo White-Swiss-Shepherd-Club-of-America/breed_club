@@ -30,7 +30,8 @@ describe("bytea column", () => {
   });
 
   it("writes only the bytes of a view, as a Buffer", () => {
-    const written = write(new Uint8Array(slice().buffer, slice().byteOffset, 3));
+    const view = slice();
+    const written = write(new Uint8Array(view.buffer, view.byteOffset, 3));
     expect(Buffer.isBuffer(written)).toBe(true);
     expect(Array.from(written as Buffer)).toEqual([0, 255, 16]);
   });

@@ -1,4 +1,4 @@
-import { createSign, generateKeyPairSync, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import app from "../index.js";
@@ -12,6 +12,7 @@ import {
 } from "../db/schema.js";
 import { getTestDb, TEST_DATABASE_URL } from "../test/db.js";
 import { hasDb } from "../test/setup.js";
+import { createTestAuth } from "../test/auth.js";
 
 /**
  * Regression tests for the three PII IDOR holes (plan §5, T5):
@@ -32,11 +33,7 @@ import { hasDb } from "../test/setup.js";
  * session tokens locally. No network, no Clerk account.
  */
 
-const { publicKey, privateKey } = generateKeyPairSync("rsa", {
-  modulusLength: 2048,
-  publicKeyEncoding: { type: "spki", format: "pem" },
-  privateKeyEncoding: { type: "pkcs8", format: "pem" },
-});
+const { publicKey, token } = createTestAuth();
 
 const env = {
   DATABASE_URL: TEST_DATABASE_URL,
@@ -44,20 +41,6 @@ const env = {
   CLERK_SECRET_KEY: "sk_test_offline",
   CLERK_JWT_KEY: publicKey,
 };
-
-/** Signs a Clerk-shaped session token for `clerkUserId`. */
-function token(clerkUserId: string): string {
-  const now = Math.floor(Date.now() / 1000);
-  const header = Buffer.from(
-    JSON.stringify({ alg: "RS256", typ: "JWT", kid: "local" })
-  ).toString("base64url");
-  const payload = Buffer.from(
-    JSON.stringify({ sub: clerkUserId, iat: now - 5, nbf: now - 5, exp: now + 300 })
-  ).toString("base64url");
-  const signer = createSign("RSA-SHA256");
-  signer.update(`${header}.${payload}`);
-  return `${header}.${payload}.${signer.sign(privateKey).toString("base64url")}`;
-}
 
 function get(path: string, clerkUserId?: string): Request {
   return new Request(`http://localhost${path}`, {

@@ -23,10 +23,12 @@ import { formFieldRoutes } from "./routes/form-fields.js";
 import { invitationRoutes } from "./routes/invitations.js";
 import { votingRoutes } from "./routes/voting.js";
 import { adsRoutes } from "./routes/ads.js";
+import { geneticsRoutes } from "./routes/genetics.js";
 import { createDb } from "./db/client.js";
 import { clubs } from "./db/schema.js";
 import { eq } from "drizzle-orm";
 import { refreshHealthStatisticsCache } from "./lib/compute-health-stats.js";
+import { rebuildCore } from "./lib/genetics/store.js";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -73,6 +75,12 @@ app.get("/api/version", (c) =>
   c.json({ version: c.env.BUILD_VERSION ?? pkg.version })
 );
 
+// DNA responses must never be cached. Registered first so it covers errors too.
+app.use("/api/genetics/*", async (c, next) => {
+  await next();
+  c.res.headers.set("Cache-Control", "private, no-store");
+});
+
 // All /api/* routes get club context, optional auth, and member loading
 app.use("/api/*", clubContext, optionalAuth, loadMember);
 
@@ -110,6 +118,9 @@ app.route("/api/litters", litterRoutes);
 
 // File uploads
 app.route("/api/uploads", uploadRoutes);
+
+// Dog DNA
+app.route("/api/genetics", geneticsRoutes);
 
 // Membership form fields (admin)
 app.route("/api/admin/form-fields", formFieldRoutes);
@@ -179,11 +190,17 @@ export default {
       .where(eq(clubs.slug, env.CLUB_SLUG))
       .limit(1);
 
-    const work = club ? refreshHealthStatisticsCache(db, club.id) : Promise.resolve();
-    ctx.waitUntil(
-      work
-        .catch((err) => console.error("health statistics refresh failed", err))
-        .finally(close)
-    );
+    // Each job catches its own errors, so neither can stop the other.
+    const work = club
+      ? [
+          refreshHealthStatisticsCache(db, club.id).catch((err) =>
+            console.error("health statistics refresh failed", err)
+          ),
+          rebuildCore(db, club.id, { limit: 10 }).catch((err) =>
+            console.error("core rebuild failed", err)
+          ),
+        ]
+      : [];
+    ctx.waitUntil(Promise.all(work).finally(close));
   },
 };
