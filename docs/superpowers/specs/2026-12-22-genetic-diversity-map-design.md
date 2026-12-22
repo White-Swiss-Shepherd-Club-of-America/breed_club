@@ -101,6 +101,10 @@ dog was uploaded can guess. Access control cannot fully prevent this. The consen
 
 When a dog changes owner, access follows the current owner.
 
+Existing routes let some people set a dog's owner to themselves. Once a dog has DNA, only its
+current owner or an admin can do that, and a submitter who cannot manage its DNA cannot delete
+the dog. Dogs without DNA are unaffected.
+
 ## Consent and removal
 
 The upload form requires agreement that the DNA is stored, appears as an unnamed dot to

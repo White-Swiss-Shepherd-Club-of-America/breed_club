@@ -235,9 +235,9 @@ Run the last test over 20 seeds. Also assert `dnaSex` for `{ x: 0.002, y: 1 }` m
   - `ownsDogGenetics(auth, dog: { owner_id: string | null }): boolean`: `owner_id` is not null and equals `auth.contactId`
   - `canViewDogGenetics(auth, dog): boolean`: owner, or `hasPermission(auth, "genetics:view_all")`
   - `canManageDogGenetics(auth, dog): boolean`: owner, or `auth.isAdmin`
-  - `deleteDogDna(env, db, dogId: string): Promise<void>`: removes every R2 object under `genetics/<dogId>/` first, following list pages, then the rows
+  - `deleteDogDna(env, db, dogId: string): Promise<void>`: in one transaction, deletes the rows (and the dog, when deleting a dog), then every R2 object under `genetics/<dogId>/`, following list pages. Objects go last so a failed deletion never destroys a file
   - `loadGenotype(db, dogId): Promise<{ codes: Uint8Array; coreListId: string; hash: string } | null>`, returning core codes
-  - `getCoreList(db): Promise<{ id: string; chrom: Uint8Array; pos: Uint32Array } | null>`: the stored list with the fewest markers
+  - `getCoreList(db): Promise<{ id: string; chrom: Uint8Array; pos: Uint32Array } | null>`: the list with the fewest markers that some dog's DNA uses, so deleting a bad file restores the core
   - `rebuildCore(db, clubId, opts: { limit: number }): Promise<number>`: rebuilds core genotypes, fingerprint and figures for dogs whose `core_list_id` is out of date. Runs hourly with `limit: 10`, and without a limit in `load-map`.
   - `makeFingerprint(codes, chrom): Uint8Array`: packed codes of 512 evenly spaced autosomal markers
   - `createTestAuth(): { publicKey: string; token(userId: string): string }` and `createFakeBucket(): R2Bucket & { keys(): string[] }`
@@ -316,7 +316,8 @@ Server checks, in order: manage access (404 otherwise), consent given and curren
   - `runNeededParentChecks(db, clubId: string, opts: { dogId?: string; limit: number }): Promise<number>`
   - `interface ParentStatus { role: "sire" | "dam"; parentName: string; status: "consistent" | "unclear" | "mismatch" | "insufficient" | "no_dna" | "pending"; outcome: string | null }`
   - `getParentStatuses(db, dogId): Promise<ParentStatus[]>`
-  - `GET /api/genetics/parentage` -> `{ checks: { id, dog: { id, name }, parent: { id, name }, role, verdict, oppositePct, trioPct, outcome, note, fits: { id, name }[] }[] }`
+  - `GET /api/genetics/parentage` -> `{ checks: { id, dog: { id, name }, parent: { id, name }, role, verdict, oppositePct, trioPct, outcome, note }[] }`
+  - `GET /api/genetics/parentage/:id/fits` -> `{ fits: { id, name }[] }`, one check at a time so a long list stays within the CPU budget
   - `PATCH /api/genetics/parentage/:id` with `{ outcome, note? }`
 
 A stored check is **current** when `parent_id` still equals the dog's `sire_id` or `dam_id` for that role and both hashes match the stored genotypes. Every read joins on those conditions, so outdated rows are never shown. `runNeededParentChecks` finds listed pairs with DNA on both sides, the same `core_list_id` and no current check, then upserts, clearing `outcome`, `note`, `reviewed_by` and `reviewed_at`. With `dogId`, it covers that dog as child and as parent. Do not hook into code that writes `sire_id`; eight places do.
