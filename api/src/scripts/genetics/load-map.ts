@@ -100,10 +100,33 @@ async function indexes(tx: Database, clubId: string, mapId: string, file: MapFil
 }
 
 /**
+ * Share-locks the genotypes of the club's dogs until the load commits, which
+ * holds off a replaced file or a core rebuild. Returns whose they are.
+ *
+ * A statement of its own, joining only on dog_id, which never changes. After
+ * waiting for another transaction, Postgres rechecks a row against the rows it
+ * was first joined to: a join on core_list_id would silently drop a dog whose
+ * core list a rebuild had just changed. In dog order, so loads cannot deadlock.
+ */
+async function lockGenotypes(tx: Database, clubId: string): Promise<string[]> {
+  const rows = await tx
+    .select({ dogId: dogGenotypes.dog_id })
+    .from(dogGenotypes)
+    .innerJoin(dogs, eq(dogs.id, dogGenotypes.dog_id))
+    .where(eq(dogs.club_id, clubId))
+    .orderBy(dogGenotypes.dog_id)
+    .for("share", { of: dogGenotypes });
+  return rows.map((r) => r.dogId);
+}
+
+/**
  * Places the dogs that are not on this map, and brings figures from an older
  * method up to date. Returns how many dogs were given a position.
  */
 async function placeDogs(tx: Database, clubId: string, mapId: string, file: MapFile) {
+  const locked = await lockGenotypes(tx, clubId);
+  // Read only now, in new statements, so as to see what a rebuild we waited for
+  // committed: its core lists need indexes, and its dogs have new core genotypes.
   const byList = await indexes(tx, clubId, mapId, file);
   const rows = await tx
     .select({
@@ -115,21 +138,18 @@ async function placeDogs(tx: Database, clubId: string, mapId: string, file: MapF
       methodVersion: dogGeneticResults.method_version,
     })
     .from(dogGenotypes)
-    .innerJoin(dogs, eq(dogs.id, dogGenotypes.dog_id))
     .innerJoin(dogGeneticResults, eq(dogGeneticResults.dog_id, dogGenotypes.dog_id))
     .innerJoin(geneticMarkerLists, eq(geneticMarkerLists.id, dogGenotypes.core_list_id))
     .where(
       and(
-        eq(dogs.club_id, clubId),
+        inArray(dogGenotypes.dog_id, locked),
         or(
           isNull(dogGeneticResults.map_id),
           ne(dogGeneticResults.map_id, mapId),
           ne(dogGeneticResults.method_version, METHOD_VERSION)
         )
       )
-    )
-    // Holds off a replaced file or a core rebuild until the positions are in.
-    .for("share", { of: dogGenotypes });
+    );
 
   const founders = new Set(file.founderHashes);
   const locations = new Map<string, Awaited<ReturnType<typeof loadLocations>>>();

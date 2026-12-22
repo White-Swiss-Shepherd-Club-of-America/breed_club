@@ -178,15 +178,31 @@ describe("building a map", () => {
         placement.encodeMapIndex(file, list),
         file.founderHashes.includes(dogsIn[i].hash)
       );
+    // The previous map with two axes swapped and the third flipped, as a mirror
+    // image of a map is an equally good fit of the same dogs.
+    const from = [1, 0, 2];
+    const sign = [1, 1, -1];
+    const turned: MapFile = {
+      ...file50,
+      founderMatrix: [0, 1, 2].flatMap((i) =>
+        [0, 1, 2].map((j) => sign[i] * sign[j] * file50.founderMatrix[from[i] * 3 + from[j]])
+      ),
+      markers: {
+        ...file50.markers,
+        weights: [0, 1, 2].map((k) =>
+          file50.markers.weights[from[k]].map((w) => sign[k] * w)
+        ) as MapFile["markers"]["weights"],
+      },
+    };
     const moved = (file: MapFile) =>
       dogsIn.reduce((sum, _, i) => {
-        const before = at(file50, i);
+        const before = at(turned, i);
         return sum + Math.hypot(...at(file, i).map((v, k) => v - before[k]));
       }, 0);
 
-    const aligned = buildMap({ ...input, previous: file50 });
+    const aligned = buildMap({ ...input, previous: turned });
     expect(aligned.unaligned).toBe(false);
-    expect(moved(aligned.file)).toBeLessThan(moved(buildMapFile(input)) + 1e-6);
+    expect(moved(aligned.file)).toBeLessThan(moved(buildMapFile(input)) / 4);
     // Turned, so the founder correction is no longer one number per axis.
     expect(Math.abs(aligned.file.founderMatrix[1])).toBeGreaterThan(0);
     expect(buildMapFile(input).founderMatrix[1]).toBe(0);
@@ -656,49 +672,104 @@ describe.skipIf(!hasDb)("loading a map", () => {
     logged.mockRestore();
   });
 
+  /**
+   * Connections for tests that need two things at once: `loader` and uploads are
+   * named, so that waiting() counts their lock waits and nobody else's. `held`
+   * is a transaction of its own for them to wait on.
+   */
+  async function overlap(
+    body: (tools: {
+      loading: (file: MapFile) => ReturnType<typeof loadMapFile>;
+      held: postgres.ReservedSql;
+      waiting: (count: number) => Promise<unknown>;
+    }) => Promise<void>
+  ) {
+    const name = `map-test-${nonce}`;
+    const named = postgres(TEST_DATABASE_URL, { max: 1, connection: { application_name: name } });
+    const other = postgres(TEST_DATABASE_URL, { max: 1 });
+    const poll = postgres(TEST_DATABASE_URL, { max: 1 });
+    const url = new URL(TEST_DATABASE_URL);
+    url.searchParams.set("application_name", name);
+    env.DATABASE_URL = url.toString();
+    try {
+      const held = await other.reserve();
+      await held`begin`;
+      await body({
+        loading: (file) =>
+          loadMapFile(drizzle(named, { schema: { ...schema, ...relations } }), clubId, file),
+        held,
+        waiting: (count) =>
+          vi.waitFor(
+            async () => {
+              const [{ n }] = await poll<{ n: number }[]>`
+                select count(*)::int as n from pg_stat_activity
+                where application_name = ${name} and wait_event_type = 'Lock'`;
+              expect(n).toBeGreaterThanOrEqual(count);
+            },
+            { timeout: 3000, interval: 20 }
+          ),
+      });
+      held.release();
+    } finally {
+      env.DATABASE_URL = TEST_DATABASE_URL;
+      // The blocker first: ending it frees anything still waiting on it.
+      await other.end({ timeout: 1 });
+      await named.end({ timeout: 5 });
+      await poll.end({ timeout: 5 });
+    }
+  }
+
   it("puts an upload that overlaps a load on the new map", async () => {
     const ids = await founders(3);
     await load(file50);
     const id = await newDog();
-    const loader = postgres(TEST_DATABASE_URL, { max: 1 });
-    const blocker = postgres(TEST_DATABASE_URL, { max: 1 });
-    const poll = postgres(TEST_DATABASE_URL, { max: 1 });
-    /** Until this many connections wait on a lock. */
-    const waiting = (count: number) =>
-      vi.waitFor(
-        async () => {
-          const [{ n }] = await poll<{ n: number }[]>`
-            select count(*)::int as n from pg_stat_activity
-            where datname = current_database() and wait_event_type = 'Lock'`;
-          expect(n).toBeGreaterThanOrEqual(count);
-        },
-        { timeout: 5000, interval: 20 }
-      );
-    try {
-      const held = await blocker.reserve();
-      await held`begin`;
+    await overlap(async ({ loading, held, waiting }) => {
       await held`select 1 from dog_genetic_results where dog_id = ${ids[0]} for update`;
-      const loading = loadMapFile(
-        drizzle(loader, { schema: { ...schema, ...relations } }),
-        clubId,
-        file40
-      );
+      const loaded = loading(file40);
       // The loader now holds the map rows and waits for the row above.
       await waiting(1);
-      const uploading = upload(id, founderDna[9]);
+      const uploaded = upload(id, founderDna[9]);
       await waiting(2);
       await held`commit`;
-      held.release();
-      await Promise.all([loading, uploading]);
-    } finally {
-      await loader.end({ timeout: 5 });
-      await blocker.end({ timeout: 5 });
-      await poll.end({ timeout: 5 });
-    }
+      await Promise.all([loaded, uploaded]);
+    });
     const [map] = await activeMap();
     expect(map.version).toBe("40");
     expect((await resultOf(id)).map_id).toBe(map.id);
     expect((await resultOf(id)).x).not.toBeNull();
+  });
+
+  it.each([
+    ["another dog's, so sure to have an index", true],
+    ["on no committed dog, so without an index", false],
+  ])("places a dog whose core list changes during a load to one %s", async (_, inUse) => {
+    const [id] = await founders(3);
+    const smaller = thin(founderDna[0], 9);
+    const listId = await markerList(smaller.markers);
+    if (inUse) await storeDna(await newDog(), thin(founderDna[20], 9));
+    await load(file50);
+
+    await overlap(async ({ loading, held, waiting }) => {
+      // What rebuildCore does, not yet committed.
+      await held`
+        update dog_genotypes
+        set core_list_id = ${listId}, core_genotypes = ${Buffer.from(pack(smaller.codes))}
+        where dog_id = ${id}`;
+      const loaded = loading(file40);
+      await waiting(1);
+      await held`commit`;
+      await loaded;
+    });
+
+    const [map] = await activeMap();
+    const result = await resultOf(id);
+    expect(result.map_id).toBe(map.id);
+    const expected = placement.placeDog(
+      smaller.codes,
+      placement.encodeMapIndex(file40, smaller.markers),
+      true
+    );
+    [result.x, result.y, result.z].forEach((v, k) => expect(v).toBeCloseTo(expected[k], 4));
   });
 
   describe("the build command", () => {
