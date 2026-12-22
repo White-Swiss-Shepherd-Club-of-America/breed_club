@@ -363,11 +363,11 @@ Nothing outside `api/src/scripts/` may import these files, so `ml-matrix` never 
 - `interface Axes { counted: number[]; means: Float32Array; weights: [Float32Array, Float32Array, Float32Array]; scores: number[][]; varianceShare: [number, number, number] }`. `counted` is the homozygous code (1 to 4) of the counted letter.
 - `fitAxes(dogs: Uint8Array[], markers: number[]): Axes`
 - `project(codes, markers, axes): [number, number, number]`
-- `leaveOneOut(dogs, markers, axes): { scale: [number, number, number]; medianError: number }`
+- `leaveOneOut(dogs, markers, axes): { founderScale: [number, number, number]; medianError: number }`
 - `alignAxes(axes: Axes, target: number[][]): Axes`: best rotation or reflection onto target positions of the same dogs
 - `suggestFounders(dogs: { id: string; codes: Uint8Array }[], chrom): string[]`: while any pair has `oppositePct` under 1, drop the dog with the most such pairs
 
-Method: count letters (0, 1, 2), subtract each marker's mean, treat missing as the mean, and find eigenvectors of the dogs-by-dogs matrix. For `leaveOneOut`, refit without each founder, align to the full fit using the remaining founders, project the one left out, and set each axis's scale to the least-squares slope of full score on projected score. `medianError` is the median distance after scaling, divided by the median distance of founders from the center.
+Method: count letters (0, 1, 2), subtract each marker's mean, treat missing as the mean, and find eigenvectors of the dogs-by-dogs matrix. For `leaveOneOut`, refit without each founder, align to the full fit using the remaining founders, and project the one left out. `founderScale` per axis is the sum of full score times left-out projection over the sum of full score squared, clamped to 0..1. Founders are shown at score times `founderScale`, everyone else at the raw projection, so both are on the same footing and an axis without real structure goes flat. (Scaling newcomers up instead divides by almost nothing on such an axis.) `medianError` is the median distance between a founder's scaled score and its left-out projection, over the median distance of those projections from the center.
 
 - [ ] **Step 1: Write failing tests** using 40 synthetic dogs in three groups with different letter frequencies:
 
@@ -375,9 +375,9 @@ Method: count letters (0, 1, 2), subtract each marker's mean, treat missing as t
 it("separates the groups", () => { /* smallest distance between group centers > 3x largest distance from a dog to its own center */ });
 it("projects a founder to its own score", () => { /* each axis within 1e-3 */ });
 it("corrects the pull toward the center", () => {
-  const { scale } = leaveOneOut(dogs, markers, axes);
-  expect(scale[0]).toBeGreaterThan(1);
-  // 10 new dogs per group: scaled group centers lie closer to the founders' centers than unscaled ones
+  const { founderScale } = leaveOneOut(dogs, markers, axes);
+  expect(founderScale[0]).toBeGreaterThan(0.5); expect(founderScale[0]).toBeLessThan(1);
+  // 10 new dogs per group: new group centers lie closer to the scaled founders' centers than to the unscaled ones
 });
 it("lines a refit up with the previous map", () => {
   // flip one axis and swap two; after alignAxes, scores match the originals within 1e-3
@@ -407,8 +407,8 @@ it("keeps one dog from each close pair", () => { /* parent and pup: exactly one 
 interface MapFile {
   format: 1; label: string; version: string; createdAt: string;
   preliminary: boolean; founderCount: number;
-  varianceShare: [number, number, number]; axisScale: [number, number, number];
-  markers: { names: string[]; counted: string; means: number[]; weights: [number[], number[], number[]] };
+  varianceShare: [number, number, number]; founderScale: [number, number, number];
+  markers: { names: string[]; counted: string; other: string; means: number[]; weights: [number[], number[], number[]] };
   percentiles: { froh: number[]; heterozygosity: number[]; shared: number[] }; // 101 values each, 0th to 100th
   founderHashes: string[]; // dog_genotypes.genotype_hash
 }
@@ -416,7 +416,7 @@ interface MapFile {
 
 - `buildMapFile(input: { dogs: { id: string; codes: Uint8Array; hash: string }[]; markers: MarkerList; label: string; version: string; previous?: MapFile; allowSmall: boolean }): MapFile`
 - `loadMapFile(db, clubId: string, file: MapFile): Promise<{ changed: boolean; placed: number }>`
-- `encodeMapIndex(file: MapFile, list: MarkerList): Uint8Array` and `placeDog(codes: Uint8Array, index: Uint8Array, isFounder: boolean): [number, number, number]`. The index holds, per usable marker, its position in the marker list, counted code, mean and three weights, plus the axis scale. Scale applies only when `isFounder` is false.
+- `encodeMapIndex(file: MapFile, list: MarkerList): Uint8Array` and `placeDog(codes: Uint8Array, index: Uint8Array, isFounder: boolean): [number, number, number]`. The index holds, per usable marker, its position in the marker list, counted code, mean and three weights, plus `founderScale`, which applies only when `isFounder` is true.
 - `percentileOf(table: number[], value: number): number`
 
 Commands:
@@ -440,7 +440,7 @@ A map is built from core genotypes, so founders may come from either chip. Run `
 | `JSON.stringify(mapFile)` | contains no dog ID and no dog name |
 | Load, then load the same file again | `changed: true`, then `changed: false`; one active map |
 | Load a second map | only the second is active; every dog has the new `map_id` |
-| Founder placed | equals its axis score within 1e-2 |
+| Founder placed | equals its axis score times `founderScale` within 1e-2 |
 | Dog on a marker list lacking 30% of the map's markers | still placed |
 | Dog on a list lacking more than half | `x` null, `map_id` null |
 | Upload after a map is loaded, known list | placed immediately |

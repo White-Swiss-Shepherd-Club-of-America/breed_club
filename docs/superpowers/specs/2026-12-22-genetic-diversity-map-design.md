@@ -275,12 +275,14 @@ genotypes from the database, so it needs that environment's `DATABASE_URL`.
 1. Suggest a founding group with few close relatives. The administrator reviews the list.
 2. Drop markers that are mostly missing or barely vary, and thin those close together.
 3. Find the three directions that separate the founders most (principal component analysis).
-4. Measure how far each founder moves when left out, and store a correction per axis. Without
-   it, newly placed dogs are pulled toward the center and look less distinct than they are.
+4. Measure how much of each founder's position survives when that founder is left out, and store
+   a correction per axis. Founders help define the axes, so they land farther out than later dogs
+   would. Bringing founders in by this amount puts everyone on the same footing. An axis with no
+   real pattern goes flat instead of showing noise as distance.
 5. Turn the new map to line up with the previous one, so a rebuild moves dogs as little as possible.
 6. Write one file: markers with averages and weights, corrections, percentiles, share of
    variation, label, founder count. It holds no dog IDs or genotypes, only a one-way checksum of each founder's data so the
-   app knows which dogs the correction in step 4 does not apply to.
+   app knows which dogs the correction in step 4 applies to.
 
 It refuses fewer than 30 founders unless told the map is preliminary. **[call]** 30 and 50 are
 working rules, not scientific thresholds; the left-out results show whether a map is stable.
