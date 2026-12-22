@@ -1,5 +1,5 @@
 /** Stored DNA: the core marker list, core genotypes and removal. */
-import { and, asc, eq, ne, or } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, or } from "drizzle-orm";
 import {
   computeFigures,
   decodeChromPos,
@@ -44,11 +44,21 @@ export async function loadLocations(db: Database, listId: string): Promise<CoreL
   return { id: listId, ...decodeChromPos(list.chrom_pos) };
 }
 
-/** The list every dog is compared on: the stored one with the fewest markers. */
-export async function getCoreList(db: Database): Promise<CoreList | null> {
+/**
+ * The list every dog is compared on: the one with the fewest markers that some
+ * dog's DNA is on. Lists nobody uses are ignored, so deleting a bad file also
+ * undoes its effect on the others. `replacing` leaves out the dog whose file is
+ * about to be replaced.
+ */
+export async function getCoreList(db: Database, replacing?: string): Promise<CoreList | null> {
+  const inUse = db
+    .select({ id: dogGenotypes.marker_list_id })
+    .from(dogGenotypes)
+    .where(replacing ? ne(dogGenotypes.dog_id, replacing) : undefined);
   const [list] = await db
     .select({ id: geneticMarkerLists.id })
     .from(geneticMarkerLists)
+    .where(inArray(geneticMarkerLists.id, inUse))
     .orderBy(
       asc(geneticMarkerLists.marker_count),
       asc(geneticMarkerLists.created_at),
@@ -119,6 +129,8 @@ export async function rebuildCore(
     .from(dogGenotypes)
     .innerJoin(dogs, eq(dogs.id, dogGenotypes.dog_id))
     .where(and(eq(dogs.club_id, clubId), ne(dogGenotypes.core_list_id, core.id)))
+    // Longest waiting first; a failure sends a dog to the back of the queue.
+    .orderBy(asc(dogGenotypes.updated_at), asc(dogGenotypes.dog_id))
     .$dynamic();
   const ids = await (opts.limit === undefined ? stale : stale.limit(opts.limit));
 
@@ -164,26 +176,51 @@ export async function rebuildCore(
       });
     } catch (err) {
       console.error(`core rebuild failed for dog ${dogId}`, err);
+      await db
+        .update(dogGenotypes)
+        .set({ updated_at: new Date() })
+        .where(eq(dogGenotypes.dog_id, dogId));
     }
   }
   return rebuilt;
 }
 
 /**
- * Removes a dog's DNA: every R2 object first, then the rows. If storage fails
- * the rows stay, so no file is ever left that nothing points at.
+ * Removes a dog's DNA: the rows, then whatever `alsoDelete` does, and the R2
+ * objects last, just before the commit. A failure at any step rolls the database
+ * back with the files still there, so a refused or failed deletion loses nothing.
  *
- * Pass the transaction that deletes the dog, so that the dog stays locked
- * against uploads until it is gone.
+ * `alsoDelete` runs while the dog is locked, so what it is told cannot change
+ * under it: the dog as it is now, and whether it had DNA. Throwing refuses the
+ * deletion.
  */
 export async function deleteDogDna(
   env: Pick<Env, "CERTIFICATES_BUCKET">,
   db: Database,
-  dogId: string
+  dogId: string,
+  alsoDelete?: (
+    tx: Database,
+    dog: { owner_id: string | null } | undefined,
+    hadDna: boolean
+  ) => Promise<void>
 ): Promise<void> {
   await db.transaction(async (tx) => {
-    // Uploads take the same lock, so none can slip in between files and rows.
-    await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, dogId)).for("update");
+    // Uploads and changes of owner take the same lock.
+    const [dog] = await tx
+      .select({ owner_id: dogs.owner_id })
+      .from(dogs)
+      .where(eq(dogs.id, dogId))
+      .for("update");
+
+    await tx
+      .delete(parentageChecks)
+      .where(or(eq(parentageChecks.dog_id, dogId), eq(parentageChecks.parent_id, dogId)));
+    await tx.delete(dogGeneticResults).where(eq(dogGeneticResults.dog_id, dogId));
+    const removed = await tx
+      .delete(dogGenotypes)
+      .where(eq(dogGenotypes.dog_id, dogId))
+      .returning({ id: dogGenotypes.id });
+    await alsoDelete?.(tx, dog, removed.length > 0);
 
     try {
       let cursor: string | undefined;
@@ -201,11 +238,5 @@ export async function deleteDogDna(
         "The DNA file could not be removed, so nothing was deleted. Try again."
       );
     }
-
-    await tx
-      .delete(parentageChecks)
-      .where(or(eq(parentageChecks.dog_id, dogId), eq(parentageChecks.parent_id, dogId)));
-    await tx.delete(dogGeneticResults).where(eq(dogGeneticResults.dog_id, dogId));
-    await tx.delete(dogGenotypes).where(eq(dogGenotypes.dog_id, dogId));
   });
 }

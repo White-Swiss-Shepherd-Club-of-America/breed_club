@@ -133,7 +133,7 @@ geneticsRoutes.post("/dogs/:id/dna", requireLevel(10), async (c) => {
   const db = c.get("db");
   const warnings = await storeUpload(
     { env: c.env, db, auth, clubId: c.get("clubId"), dogId: dog.id },
-    await checkUpload(db, form)
+    await checkUpload(db, form, dog.id)
   );
   return c.json({ warnings }, 201);
 });
@@ -192,15 +192,19 @@ geneticsRoutes.get("/dogs/:id/original", requireLevel(10), async (c) => {
 });
 
 geneticsRoutes.delete("/dogs/:id", requireLevel(10), async (c) => {
-  const { dog } = await dogFor(c, canManageDogGenetics);
-  const db = c.get("db");
-  const [had] = await db
-    .select({ id: dogGenotypes.id })
-    .from(dogGenotypes)
-    .where(eq(dogGenotypes.dog_id, dog.id));
+  const { auth, dog } = await dogFor(c, canManageDogGenetics);
   // Runs even without a row, to sweep up any file a failed replacement left.
-  await deleteDogDna(c.env, db, dog.id);
-  if (had) await log(c, dog.id, "dna_delete");
+  await deleteDogDna(c.env, c.get("db"), dog.id, async (tx, current, hadDna) => {
+    // The dog may have been sold while this request waited for its lock.
+    if (!current || !canManageDogGenetics(auth, current)) throw notFound("Dog");
+    if (!hadDna) return;
+    await logDnaEvent(tx, {
+      clubId: c.get("clubId"),
+      dogId: dog.id,
+      memberId: auth.memberId!,
+      action: "dna_delete",
+    });
+  });
   return c.body(null, 204);
 });
 

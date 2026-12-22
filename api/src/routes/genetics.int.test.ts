@@ -6,7 +6,7 @@
  * smallest one on file, so a leftover list would change the next test.
  */
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
   computeFigures,
@@ -23,13 +23,18 @@ import {
   dogAuditLogs,
   dogGeneticResults,
   dogGenotypes,
+  dogOwnershipTransfers,
   dogs,
   geneticMarkerLists,
+  litterPups,
+  litters,
   members,
   membershipTiers,
   parentageChecks,
 } from "../db/schema.js";
 import { getCoreList, loadGenotype, rebuildCore } from "../lib/genetics/store.js";
+import { checkUpload } from "../lib/genetics/check-upload.js";
+import { storeUpload } from "../lib/genetics/upload.js";
 import { createTestAuth } from "../test/auth.js";
 import { createFakeBucket } from "../test/bucket.js";
 import { getTestDb, TEST_DATABASE_URL } from "../test/db.js";
@@ -637,6 +642,203 @@ describe.skipIf(!hasDb)("genetics routes", () => {
     });
   });
 
+  describe("after an upload is committed", () => {
+    it("reports success even if the duplicate check fails", async () => {
+      const dogId = await newDog();
+      const checked = await checkUpload(
+        db,
+        await form(partsOf(syntheticDog({ seed: 1, markers: SMALL }))),
+        dogId
+      );
+      // Only the reads made outside the transaction fail.
+      const broken = {
+        transaction: db.transaction.bind(db),
+        select: () => {
+          throw new Error("database down");
+        },
+      };
+      const auth = { isAdmin: false, contactId: contactId.owner, memberId: memberId.owner, flags: {} };
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      await expect(
+        storeUpload({ env, db: broken, auth, clubId, dogId } as never, checked)
+      ).resolves.toEqual([]);
+      log.mockRestore();
+      expect(await genotypeRow(dogId)).toBeDefined();
+    });
+
+    it("keeps the old file and row when a replacement fails", async () => {
+      const dogId = await newDog();
+      await uploadOk(dogId, syntheticDog({ seed: 1, markers: SMALL }));
+      const row = await genotypeRow(dogId);
+      const result = await resultRow(dogId);
+      const name = `fail_${nonce}`;
+      await db.execute(
+        sql.raw(`create function ${name}() returns trigger language plpgsql as
+          $$ begin if new.dog_id = '${dogId}' then raise exception 'forced'; end if; return new; end $$`)
+      );
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await db.execute(
+          sql.raw(`create trigger ${name} before insert on dog_genetic_results
+            for each row execute function ${name}()`)
+        );
+        const res = await upload(dogId, syntheticDog({ seed: 2, markers: SMALL }));
+        expect(res.status).toBe(500);
+      } finally {
+        log.mockRestore();
+        await db.execute(sql.raw(`drop function ${name}() cascade`));
+      }
+      expect(await genotypeRow(dogId)).toEqual(row);
+      expect(await resultRow(dogId)).toEqual(result);
+      expect(env.CERTIFICATES_BUCKET.keys()).toEqual([row.original_key]);
+    });
+  });
+
+  /**
+   * Starts a request while the dog is locked, makes a change once the request is
+   * waiting for the lock, and commits. Code that reads before locking, or does
+   * not lock, acts on what is no longer true.
+   */
+  async function whileLocked(
+    dogId: string,
+    request: () => Promise<Response>,
+    change: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<unknown>
+  ): Promise<Response> {
+    let response!: Promise<Response>;
+    await db.transaction(async (tx) => {
+      await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, dogId)).for("update");
+      let settled = false;
+      response = request().finally(() => (settled = true));
+      for (let i = 0; i < 200 && !settled; i++) {
+        await tx.execute(sql`select pg_stat_clear_snapshot()`);
+        const blocked = await tx.execute(
+          sql`select 1 from pg_stat_activity where pg_backend_pid() = any(pg_blocking_pids(pid))`
+        );
+        if (blocked.length) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await change(tx);
+    });
+    return response;
+  }
+
+  /** DNA rows for a dog, as an upload would leave them, written on a transaction. */
+  async function dnaFrom(donorId: string) {
+    const { id: _, ...row } = await genotypeRow(donorId);
+    return (dogId: string) => (tx: Parameters<Parameters<typeof whileLocked>[2]>[0]) =>
+      tx.insert(dogGenotypes).values({ ...row, dog_id: dogId });
+  }
+
+  describe("making yourself the owner", () => {
+    const REFUSAL = "Only an admin can assign this dog to you.";
+
+    async function dogWithDna(values: Partial<typeof dogs.$inferInsert> = {}) {
+      const dogId = await newDog("owner", values);
+      await uploadOk(dogId, syntheticDog({ seed: 1, markers: SMALL }));
+      return dogId;
+    }
+    const ownerOf = async (dogId: string) =>
+      (await db.select({ id: dogs.owner_id }).from(dogs).where(eq(dogs.id, dogId)))[0].id;
+    const json = (method: string, path: string, who: Who, body: object) =>
+      call(method, path, who, JSON.stringify(body), { "Content-Type": "application/json" });
+    const message = async (res: Response) =>
+      ((await res.json()) as { error: { message: string } }).error.message;
+
+    const patches: [string, Who, (id: string) => string, () => Partial<typeof dogs.$inferInsert>][] = [
+      [
+        "a pending dog's submitter",
+        "stranger",
+        (id) => `/api/dogs/${id}`,
+        () => ({ status: "pending", submitted_by: memberId.stranger }),
+      ],
+      ["a registry manager", "registrar", (id) => `/api/admin/dogs/${id}`, () => ({})],
+    ];
+
+    describe.each(patches)("by %s", (_, who, path, values) => {
+      const assign = (dogId: string, to: string, as: Who = who) =>
+        json("PATCH", path(dogId), as, { owner_id: to });
+
+      it("is refused when the dog has DNA", async () => {
+        const dogId = await dogWithDna(values());
+        for (const spelling of [contactId[who], contactId[who].toUpperCase()]) {
+          const res = await assign(dogId, spelling);
+          expect(res.status).toBe(403);
+          expect(await message(res)).toBe(REFUSAL);
+        }
+        expect(await ownerOf(dogId)).toBe(contactId.owner);
+        expect((await call("GET", `/api/genetics/dogs/${dogId}`, who)).status).toBe(404);
+      });
+
+      it("is allowed without DNA, and to someone else with it", async () => {
+        const plain = await newDog("owner", values());
+        expect((await assign(plain, contactId[who])).status).toBe(200);
+        expect(await ownerOf(plain)).toBe(contactId[who]);
+
+        const dogId = await dogWithDna(values());
+        expect((await assign(dogId, contactId.approver)).status).toBe(200);
+        expect(await ownerOf(dogId)).toBe(contactId.approver);
+      });
+
+      it("sees an upload that lands while it is changing the owner", async () => {
+        const dna = await dnaFrom(await dogWithDna());
+        const dogId = await newDog("owner", values());
+        const res = await whileLocked(dogId, () => assign(dogId, contactId[who]), dna(dogId));
+        expect(res.status).toBe(403);
+        expect(await ownerOf(dogId)).toBe(contactId.owner);
+      });
+    });
+
+    it("is allowed to an admin", async () => {
+      const dogId = await dogWithDna();
+      const res = await json("PATCH", `/api/admin/dogs/${dogId}`, "admin", { owner_id: contactId.admin });
+      expect(res.status).toBe(200);
+      expect(await ownerOf(dogId)).toBe(contactId.admin);
+    });
+
+    async function transfer(dogId: string, to: Who, approver: Who = "approver") {
+      const asked = await json("POST", `/api/dogs/${dogId}/transfer`, "approver", {
+        new_owner_id: contactId[to],
+      });
+      expect(asked.status).toBe(201);
+      const { id } = ((await asked.json()) as { transfer: { id: string } }).transfer;
+      const approve = () => call("POST", `/api/admin/transfers/${id}/approve`, approver);
+      const status = async () =>
+        (await db.select().from(dogOwnershipTransfers).where(eq(dogOwnershipTransfers.id, id)))[0]
+          .status;
+      return { approve, status };
+    }
+
+    it("by transfer is refused when the dog has DNA", async () => {
+      const dogId = await dogWithDna();
+      const { approve, status } = await transfer(dogId, "approver");
+      const res = await approve();
+      expect(res.status).toBe(403);
+      expect(await message(res)).toBe(REFUSAL);
+      expect(await status()).toBe("pending");
+      expect(await ownerOf(dogId)).toBe(contactId.owner);
+    });
+
+    it.each<[string, Who, Who, boolean]>([
+      ["to someone else", "stranger", "approver", true],
+      ["of a dog without DNA", "approver", "approver", false],
+      ["approved by an admin for themselves", "admin", "admin", true],
+    ])("leaves a transfer %s as it was", async (_, to, approver, hasDna) => {
+      const dogId = hasDna ? await dogWithDna() : await newDog();
+      const { approve, status } = await transfer(dogId, to, approver);
+      expect((await approve()).status).toBe(200);
+      expect(await status()).toBe("approved");
+      expect(await ownerOf(dogId)).toBe(contactId[to]);
+    });
+
+    it("by transfer sees an upload that lands during approval", async () => {
+      const dna = await dnaFrom(await dogWithDna());
+      const dogId = await newDog();
+      const { approve } = await transfer(dogId, "approver");
+      expect((await whileLocked(dogId, approve, dna(dogId))).status).toBe(403);
+      expect(await ownerOf(dogId)).toBe(contactId.owner);
+    });
+  });
+
   describe("warnings", () => {
     const dna = () => syntheticDog({ seed: 1, markers: SMALL, sex: "male" });
 
@@ -742,27 +944,21 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       expect(figures.heterozygosity).not.toBe(beforeFigures.heterozygosity);
     });
 
-    /** Two large-chip dogs, then a smaller list that no dog has brought yet. */
+    /** Two large-chip dogs still on their own list after a smaller one has arrived. */
     async function outdated() {
       const ids = [await newDog(), await newDog()];
       await uploadOk(ids[0], syntheticDog({ seed: 1, markers: LARGE }));
       await uploadOk(ids[1], syntheticDog({ seed: 2, markers: LARGE }));
-      const { markers } = syntheticDog({ seed: 1, markers: SMALL });
-      const checksum = await markerListChecksum(markers);
-      checksums.add(checksum);
-      const [list] = await db
-        .insert(geneticMarkerLists)
-        .values({
-          lab: "embark",
-          checksum,
-          marker_count: SMALL,
-          chrom_pos: encodeChromPos(markers),
-          names: markers.names.join("\n"),
-        })
-        .returning({ id: geneticMarkerLists.id });
+      const smallId = await newDog();
+      await uploadOk(smallId, syntheticDog({ seed: 3, markers: SMALL }));
+      const core = (await genotypeRow(smallId)).marker_list_id;
+      await db
+        .update(dogGenotypes)
+        .set({ core_list_id: sql`${dogGenotypes.marker_list_id}` })
+        .where(inArray(dogGenotypes.dog_id, ids));
       const moved = async () =>
-        (await Promise.all(ids.map(genotypeRow))).filter((r) => r.core_list_id === list.id).length;
-      return { moved };
+        (await Promise.all(ids.map(genotypeRow))).filter((r) => r.core_list_id === core).length;
+      return { ids, moved };
     }
 
     it("is rebuilt a few dogs at a time", async () => {
@@ -772,6 +968,133 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       expect(await rebuildCore(db, clubId, { limit: 10 })).toBe(1);
       expect(await moved()).toBe(2);
       expect(await rebuildCore(db, clubId, { limit: 10 })).toBe(0);
+    });
+
+    it("is not starved by a dog that always fails", async () => {
+      const { ids } = await outdated();
+      // A list whose positions cannot be decoded: rebuilding its dog always throws.
+      const checksum = `junk-${nonce}`;
+      checksums.add(checksum);
+      const [junk] = await db
+        .insert(geneticMarkerLists)
+        .values({ lab: "embark", checksum, marker_count: 999_999, chrom_pos: new Uint8Array(7), names: "" })
+        .returning({ id: geneticMarkerLists.id });
+      await db
+        .update(dogGenotypes)
+        .set({ marker_list_id: junk.id, updated_at: new Date(0) })
+        .where(eq(dogGenotypes.dog_id, ids[0]));
+      // Written last, so an unordered query would keep meeting the failing dog first.
+      await db
+        .update(dogGenotypes)
+        .set({ updated_at: new Date() })
+        .where(eq(dogGenotypes.dog_id, ids[1]));
+
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      let rebuilt = 0;
+      for (let run = 0; run < 2; run++) rebuilt += await rebuildCore(db, clubId, { limit: 1 });
+      log.mockRestore();
+      expect(rebuilt).toBe(1);
+      expect((await genotypeRow(ids[1])).core_list_id).not.toBe(
+        (await genotypeRow(ids[1])).marker_list_id
+      );
+    });
+
+    const removeDna = async (dogId: string) =>
+      expect((await call("DELETE", `/api/genetics/dogs/${dogId}`, "owner")).status).toBe(204);
+
+    /** A list with every `every`th marker moved, so it shares only the rest. */
+    function altered(markers: number, every: number): Parts {
+      const dna = syntheticDog({ seed: 5, markers });
+      dna.markers.pos.forEach((p, i) => i % every === 0 && (dna.markers.pos[i] = p + 1));
+      return partsOf(dna);
+    }
+
+    it("heals when the DNA behind a bad smaller list is deleted", async () => {
+      const ids = [await newDog(), await newDog()];
+      await uploadOk(ids[0], syntheticDog({ seed: 1, markers: LARGE }));
+      await uploadOk(ids[1], syntheticDog({ seed: 2, markers: LARGE }));
+      const figures = () => Promise.all(ids.map(resultRow));
+      const before = await figures();
+
+      const badId = await newDog();
+      expect((await uploadParts(badId, altered(10_000, 12))).status).toBe(201);
+      expect(await figures()).not.toEqual(before);
+
+      await removeDna(badId);
+      expect(await rebuildCore(db, clubId, { limit: 10 })).toBe(2);
+      expect(await figures()).toEqual(before);
+      for (const id of ids) {
+        const row = await genotypeRow(id);
+        expect(row.core_list_id).toBe(row.marker_list_id);
+        expect(row.core_genotypes).toEqual(row.genotypes);
+      }
+      expect(await uploadOk(await newDog(), syntheticDog({ seed: 3, markers: 11_000 }))).toEqual([]);
+    });
+
+    it("lets honest files in again once a bad first list is unused", async () => {
+      const bad = altered(SMALL, 1);
+      const badId = await newDog();
+      expect((await uploadParts(badId, bad)).status).toBe(201);
+      const honest = syntheticDog({ seed: 1, markers: LARGE });
+      const honestId = await newDog();
+      expect((await upload(honestId, honest)).status).toBe(422);
+      await removeDna(badId);
+      await uploadOk(honestId, honest);
+
+      // The server still knows the bad list, and checks it as it would a new one.
+      const again = await newDog();
+      expect((await uploadParts(again, bad)).status).toBe(422);
+      expect(await genotypeRow(again)).toBeUndefined();
+    });
+
+    it("accepts a list other dogs are on, whatever the core is now", async () => {
+      const firstId = await newDog();
+      await uploadOk(firstId, syntheticDog({ seed: 1, markers: LARGE }));
+      const { id: _, ...first } = await genotypeRow(firstId);
+      // A smaller list sharing nothing, accepted while no other DNA was on file.
+      await db.delete(dogGenotypes).where(eq(dogGenotypes.dog_id, firstId));
+      expect((await uploadParts(await newDog(), altered(SMALL, 1))).status).toBe(201);
+      await db.insert(dogGenotypes).values(first);
+
+      const res = await upload(await newDog(), syntheticDog({ seed: 2, markers: LARGE }));
+      // Its markers no longer match the core, so too few can be read on it.
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("LOW_CALL_RATE");
+    });
+
+    it("lets a known but unused list become the core again", async () => {
+      const small = syntheticDog({ seed: 2, markers: SMALL });
+      const smallId = await newDog();
+      await uploadOk(smallId, small);
+      await removeDna(smallId);
+      const bigId = await newDog();
+      await uploadOk(bigId, syntheticDog({ seed: 1, markers: LARGE }));
+      expect((await getCoreList(db))?.chrom).toHaveLength(LARGE);
+
+      await uploadOk(smallId, small);
+      const core = await getCoreList(db);
+      expect(core?.chrom).toHaveLength(SMALL);
+      expect((await genotypeRow(bigId)).core_list_id).toBe(core?.id);
+    });
+
+    it("keeps the core when its only dog uploads again on the same chip", async () => {
+      await uploadOk(await newDog(), syntheticDog({ seed: 1, markers: LARGE }));
+      const smallId = await newDog();
+      await uploadOk(smallId, syntheticDog({ seed: 2, markers: SMALL }));
+      await uploadOk(smallId, syntheticDog({ seed: 3, markers: SMALL }));
+      const row = await genotypeRow(smallId);
+      expect(row.core_list_id).toBe(row.marker_list_id);
+    });
+
+    it("moves to the new list when the only small-chip dog gets a large-chip file", async () => {
+      const bigId = await newDog();
+      await uploadOk(bigId, syntheticDog({ seed: 1, markers: LARGE }));
+      const smallId = await newDog();
+      await uploadOk(smallId, syntheticDog({ seed: 2, markers: SMALL }));
+      await uploadOk(smallId, syntheticDog({ seed: 2, markers: LARGE }));
+      const row = await genotypeRow(smallId);
+      expect(row.core_list_id).toBe(row.marker_list_id);
+      await rebuildCore(db, clubId, { limit: 10 });
+      expect((await genotypeRow(bigId)).core_list_id).toBe(row.marker_list_id);
     });
 
     it("is rebuilt by the hourly job even when the other job fails", async () => {
@@ -933,17 +1256,112 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       }
     });
 
+    const dnaDeletions = async (dogId: string) =>
+      (await db.select().from(dogAuditLogs).where(eq(dogAuditLogs.action, "dna_delete"))).filter(
+        (row) => JSON.stringify(row.changes).includes(dogId)
+      );
+
+    it.each(routes)("logs the DNA removed with %s", async (_, who, path, values) => {
+      const { dogId } = await twoDogs({ submitted_by: memberId.owner, ...values });
+      expect((await call("DELETE", path(dogId), who)).status).toBe(200);
+      expect(await dnaDeletions(dogId)).toMatchObject([{ dog_id: null, member_id: memberId[who] }]);
+      const plain = await newDog("owner", { submitted_by: memberId.owner, ...values });
+      expect((await call("DELETE", path(plain), who)).status).toBe(200);
+      expect(await dnaDeletions(plain)).toEqual([]);
+    });
+
+    describe("of a dog the database will not let go", () => {
+      /** A litter record holds on to its pup, so deleting the dog fails. */
+      async function asSoldPup(dogId: string, buyer: Who) {
+        const [litter] = await db
+          .insert(litters)
+          .values({ club_id: clubId, breeder_id: contactId.owner })
+          .returning({ id: litters.id });
+        await db
+          .insert(litterPups)
+          .values({ litter_id: litter.id, dog_id: dogId, status: "sold", buyer_contact_id: contactId[buyer] });
+      }
+      afterEach(async () => {
+        await db.delete(litters).where(eq(litters.club_id, clubId));
+      });
+
+      it.each<[string, Who, number]>([
+        ["kept by the breeder", "owner", 500],
+        ["bought by someone else", "stranger", 409],
+      ])("keeps the file and rows of a pup %s", async (_, buyer, status) => {
+        const { dogId } = await twoDogs({ submitted_by: memberId.owner, status: "pending" });
+        await db.update(dogs).set({ owner_id: contactId[buyer] }).where(eq(dogs.id, dogId));
+        await asSoldPup(dogId, buyer);
+        const keys = env.CERTIFICATES_BUCKET.keys();
+        const row = await genotypeRow(dogId);
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        expect((await call("DELETE", `/api/dogs/${dogId}`, "owner")).status).toBe(status);
+        log.mockRestore();
+        expect(env.CERTIFICATES_BUCKET.keys()).toEqual(keys);
+        expect(await genotypeRow(dogId)).toEqual(row);
+        expect(await dnaDeletions(dogId)).toEqual([]);
+      });
+    });
+
+    describe("by a submitter who may not manage the DNA", () => {
+      const submitted = () => ({ status: "pending" as const, submitted_by: memberId.stranger });
+      const remove = (dogId: string) => call("DELETE", `/api/dogs/${dogId}`, "stranger");
+
+      it("is refused when there is DNA, without saying why", async () => {
+        const { dogId } = await twoDogs(submitted());
+        const keys = env.CERTIFICATES_BUCKET.keys();
+        const res = await remove(dogId);
+        expect(res.status).toBe(409);
+        expect(((await res.json()) as { error: { message: string } }).error.message).toBe(
+          "This dog can't be deleted. Contact the club."
+        );
+        expect(env.CERTIFICATES_BUCKET.keys()).toEqual(keys);
+        expect(await genotypeRow(dogId)).toBeDefined();
+      });
+
+      it("works as before when there is none", async () => {
+        const dogId = await newDog("owner", submitted());
+        expect((await remove(dogId)).status).toBe(200);
+        expect(await db.select().from(dogs).where(eq(dogs.id, dogId))).toEqual([]);
+      });
+
+      it("is refused for DNA uploaded while the deletion was starting", async () => {
+        const donor = await newDog();
+        await uploadOk(donor, syntheticDog({ seed: 1, markers: SMALL }));
+        const dna = await dnaFrom(donor);
+        const dogId = await newDog("owner", submitted());
+        const res = await whileLocked(dogId, () => remove(dogId), dna(dogId));
+        expect(res.status).toBe(409);
+        expect(await genotypeRow(dogId)).toBeDefined();
+      });
+    });
+
+    it("re-checks access under the lock before deleting DNA", async () => {
+      const { dogId } = await twoDogs();
+      const keys = env.CERTIFICATES_BUCKET.keys();
+      const res = await whileLocked(
+        dogId,
+        () => call("DELETE", `/api/genetics/dogs/${dogId}`, "owner"),
+        (tx) => tx.update(dogs).set({ owner_id: contactId.stranger }).where(eq(dogs.id, dogId))
+      );
+      expect(res.status).toBe(404);
+      expect(env.CERTIFICATES_BUCKET.keys()).toEqual(keys);
+      expect(await genotypeRow(dogId)).toBeDefined();
+    });
+
     it.each([
       ...routes,
       ["the owner deleting the DNA", "owner", (id: string) => `/api/genetics/dogs/${id}`, {}] as (typeof routes)[number],
     ])("keeps everything when storage fails: %s", async (_, who, path, values) => {
       const { dogId } = await twoDogs({ submitted_by: memberId.owner, ...values });
+      const keys = env.CERTIFICATES_BUCKET.keys();
       env.CERTIFICATES_BUCKET.delete = async () => {
         throw new Error("storage down");
       };
       const log = vi.spyOn(console, "error").mockImplementation(() => {});
       expect((await call("DELETE", path(dogId), who)).status).toBe(500);
       log.mockRestore();
+      expect(env.CERTIFICATES_BUCKET.keys()).toEqual(keys);
       expect(await genotypeRow(dogId)).toBeDefined();
       expect(await resultRow(dogId)).toBeDefined();
       expect(

@@ -3,7 +3,7 @@
  * trusted, and nothing here makes an object per marker: a request has little
  * CPU time and a file can hold 230,000 markers.
  */
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import {
   CONSENT_VERSION,
   decodeChromPos,
@@ -12,7 +12,7 @@ import {
   unpack,
 } from "@breed-club/shared/genetics";
 import type { Database } from "../../db/client.js";
-import { geneticMarkerLists } from "../../db/schema.js";
+import { dogGenotypes, geneticMarkerLists } from "../../db/schema.js";
 import { ApiError, badRequest } from "../errors.js";
 import { getCoreList, loadLocations, type CoreList } from "./store.js";
 
@@ -38,6 +38,8 @@ export interface CheckedUpload {
   newList: { checksum: string; count: number; chromPos: Uint8Array; names: string } | null;
   genotypes: Uint8Array;
   genotypeHash: string;
+  /** No other dog's DNA is on this list. */
+  unusedList: boolean;
   /** Null when this upload's own list is, or becomes, the core. */
   core: CoreList | null;
   coreCodes: Uint8Array;
@@ -162,7 +164,11 @@ async function readNewList(form: FormData, checksum: string) {
   return { checksum, count, chromPos, names: text };
 }
 
-export async function checkUpload(db: Database, form: FormData): Promise<CheckedUpload> {
+export async function checkUpload(
+  db: Database,
+  form: FormData,
+  dogId: string
+): Promise<CheckedUpload> {
   if (form.get("consent") !== "true" || form.get("consentVersion") !== CONSENT_VERSION) {
     throw unprocessable("CONSENT_REQUIRED", "You must agree to the current consent wording");
   }
@@ -198,17 +204,26 @@ export async function checkUpload(db: Database, form: FormData): Promise<Checked
   }
   checkCallRate(codes, locations.chrom);
 
-  const current = await getCoreList(db);
+  const current = await getCoreList(db, dogId);
+  // A list no other dog's DNA is on gets the same checks as a new one.
+  const [user] = known
+    ? await db
+        .select({ id: dogGenotypes.id })
+        .from(dogGenotypes)
+        .where(and(eq(dogGenotypes.marker_list_id, known.id), ne(dogGenotypes.dog_id, dogId)))
+        .limit(1)
+    : [];
+  const unused = !user;
   let core: CoreList | null = null;
   if (current) {
     const size = current.chrom.length;
-    if (newList && countShared(locations, current) < MIN_OVERLAP * Math.min(count, size)) {
+    if (unused && countShared(locations, current) < MIN_OVERLAP * Math.min(count, size)) {
       throw unprocessable(
         "MARKER_MISMATCH",
         "This file's markers don't match the DNA files this club already has. Contact the club."
       );
     }
-    const staysCore = newList ? count >= size : known.id !== current.id;
+    const staysCore = unused ? count >= size : known.id !== current.id;
     if (staysCore) core = current;
   }
 
@@ -233,6 +248,7 @@ export async function checkUpload(db: Database, form: FormData): Promise<Checked
     genotypes,
     genotypeHash: await sha256(pack(codes)),
     core,
+    unusedList: unused,
     coreCodes,
     coreLocations: core ?? locations,
   };

@@ -194,14 +194,17 @@ export async function storeUpload(target: Target, upload: CheckedUpload): Promis
   }
   // A list that just became the core leaves earlier dogs behind. Catch some up
   // now so the duplicate check can see them; the hourly job does the rest.
-  if (upload.newList && !upload.core) {
+  if (upload.unusedList && !upload.core) {
     await rebuildCore(db, clubId, { limit: 10 }).catch((err) =>
       console.error("core rebuild failed", err)
     );
   }
 
   const warnings = [
-    await findDuplicate(target, saved.coreListId, fingerprint),
+    await findDuplicate(target, saved.coreListId, fingerprint).catch((err) => {
+      console.error(`duplicate check failed for dog ${dogId}`, err);
+      return null;
+    }),
     sexWarning(figures, saved.sex),
   ];
   return warnings.filter((w): w is Warning => w !== null);
