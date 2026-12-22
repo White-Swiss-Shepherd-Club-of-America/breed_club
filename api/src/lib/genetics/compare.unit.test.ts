@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   compareDogs,
   encodePair,
+  flaggedByTrio,
   parentVerdict,
   trioMismatchPct,
 } from "@breed-club/shared/genetics";
@@ -136,4 +137,17 @@ describe("parent checks on a family", () => {
       expect(trioMismatchPct(pup, brother, dam, chrom)).toBeGreaterThan(1);
     }
   );
+});
+
+describe("flaggedByTrio", () => {
+  it.each([
+    ["unclear", 0, true],
+    ["unclear", 0.099, true],
+    ["unclear", 0.1, false],
+    ["unclear", 0.2, false],
+    ["mismatch", 0, false],
+    ["mismatch", 4, false],
+  ] as const)("%s at %s", (verdict, oppositePct, expected) => {
+    expect(flaggedByTrio(verdict, oppositePct)).toBe(expected);
+  });
 });

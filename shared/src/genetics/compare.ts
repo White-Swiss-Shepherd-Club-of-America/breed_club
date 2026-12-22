@@ -15,8 +15,8 @@ export type ParentVerdict = "consistent" | "unclear" | "mismatch" | "insufficien
 const AUTOSOMES = 38;
 const MIN_COMPARED = 10_000;
 /** Opposite percentages: below the first is consistent, above the second is a mismatch. */
-const CONSISTENT_BELOW = 0.1;
-const MISMATCH_ABOVE = 0.3;
+export const CONSISTENT_BELOW = 0.1;
+export const MISMATCH_ABOVE = 0.3;
 
 /** Letters in common for two codes (a << 4 | b), or NOT_COMPARED if either is missing. */
 const NOT_COMPARED = 3;
@@ -63,6 +63,14 @@ export function parentVerdict({ compared, oppositePct }: Comparison): ParentVerd
   if (compared < MIN_COMPARED) return "insufficient";
   if (oppositePct < CONSISTENT_BELOW) return "consistent";
   return oppositePct > MISMATCH_ABOVE ? "mismatch" : "unclear";
+}
+
+/**
+ * Whether a flagged check is down to the two parents together: a pair that fits
+ * on its own is only called unclear when the sire and dam cannot both be right.
+ */
+export function flaggedByTrio(verdict: ParentVerdict, oppositePct: number): boolean {
+  return verdict === "unclear" && oppositePct < CONSISTENT_BELOW;
 }
 
 /** Percentage of markers where the child cannot have one letter from each claimed parent. */

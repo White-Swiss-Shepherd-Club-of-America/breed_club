@@ -42,6 +42,7 @@ import { ElectionVotePage } from "@/pages/ElectionVotePage";
 import { ElectionResultsPage } from "@/pages/ElectionResultsPage";
 import { MyAdsPage } from "@/pages/MyAdsPage";
 import { AdsApprovalPage } from "@/pages/admin/AdsApprovalPage";
+import { ParentageReviewPage } from "@/features/genetics/ParentageReviewPage";
 
 // Loaded on its own: the 3D library is large and only this page needs it.
 const GeneticMapPage = lazy(() =>
@@ -126,6 +127,14 @@ export function App() {
                 element={
                   <ProtectedRoute minLevel={20}>
                     <AdminLittersPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/admin/parentage"
+                element={
+                  <ProtectedRoute minLevel={20} flag="can_view_genetics">
+                    <ParentageReviewPage />
                   </ProtectedRoute>
                 }
               />
