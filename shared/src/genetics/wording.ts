@@ -11,6 +11,18 @@ export function percentileWording(percentile: number): string {
   return `higher than ${whole}% of ${founders}`;
 }
 
+/**
+ * Where two dogs' shared DNA stands among all the pairs of dogs a map was built from,
+ * from percentileOf().
+ */
+export function sharedPairsWording(percentile: number): string {
+  const founders = "the map's founding dogs";
+  if (percentile <= 0) return `as low as or lower than for any pair of ${founders}`;
+  if (percentile >= 100) return `as high as or higher than for any pair of ${founders}`;
+  const whole = Math.min(99, Math.max(1, Math.round(percentile)));
+  return `higher than for ${whole}% of pairs of ${founders}`;
+}
+
 /** Why a chosen file cannot be used, including the two reasons only the browser finds. */
 export type DnaFileProblem = DnaFileError["code"] | "FILE_TOO_LARGE" | "UNREADABLE";
 

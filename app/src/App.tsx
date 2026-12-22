@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { ClerkProvider } from "@clerk/clerk-react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -40,6 +41,11 @@ import { ElectionVotePage } from "@/pages/ElectionVotePage";
 import { ElectionResultsPage } from "@/pages/ElectionResultsPage";
 import { MyAdsPage } from "@/pages/MyAdsPage";
 import { AdsApprovalPage } from "@/pages/admin/AdsApprovalPage";
+
+// Loaded on its own: the 3D library is large and only this page needs it.
+const GeneticMapPage = lazy(() =>
+  import("@/features/genetics/GeneticMapPage").then((m) => ({ default: m.GeneticMapPage }))
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -208,6 +214,16 @@ export function App() {
                 element={
                   <ProtectedRoute minLevel={20}>
                     <HealthStatsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/genetic-map"
+                element={
+                  <ProtectedRoute minLevel={20}>
+                    <Suspense fallback={<p className="text-sm text-gray-600">Loading…</p>}>
+                      <GeneticMapPage />
+                    </Suspense>
                   </ProtectedRoute>
                 }
               />

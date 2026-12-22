@@ -24,6 +24,7 @@ import {
   Vote,
   List,
   Megaphone,
+  Dna,
 } from "lucide-react";
 
 export function Layout() {
@@ -63,6 +64,7 @@ export function Layout() {
     { to: "/registry", label: "Dog Registry", icon: PawPrint, show: !!isMemberOrHigher },
     { to: "/health/clearances", label: "My Health Clearances", icon: HeartPulse, show: !!member },
     { to: "/health-stats", label: "Health Statistics", icon: BarChart3, show: !!isMemberOrHigher },
+    { to: "/genetic-map", label: "Genetic Map", icon: Dna, show: !!isMemberOrHigher },
     { to: "/directory", label: "Breeder Directory", icon: Users, show: true },
     { to: "/voting", label: "Voting", icon: Vote, show: !!isMemberOrHigher },
     { to: "/apply", label: "Apply for Membership", icon: UserPlus, show: !!member && tierLevel <= 1 },
