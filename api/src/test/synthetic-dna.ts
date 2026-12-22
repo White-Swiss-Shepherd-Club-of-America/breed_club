@@ -34,7 +34,7 @@ const Y = 40;
 const MT = 42;
 const CROSSOVER_SPACING = 100e6;
 /** The furthest a group's letter frequency at one marker is from the breed's. */
-const GROUP_SHIFT = 0.4;
+const GROUP_SHIFT = 0.25;
 
 /** 38 autosomes of 92 down to 24 Mb (2.2 Gb in all), then X, Y, the shared region and MT. */
 const LENGTHS = [

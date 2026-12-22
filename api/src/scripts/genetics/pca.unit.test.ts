@@ -19,8 +19,11 @@ type Point = number[];
 const distance = (a: Point, b: Point) => Math.hypot(...a.map((v, k) => v - b[k]));
 const center = (points: Point[]) =>
   [0, 1, 2].map((k) => points.reduce((sum, p) => sum + p[k], 0) / points.length);
-const founderCenters = () =>
-  GROUP_SIZES.map((_, group) => center(axes.scores.filter((_, i) => groupOf[i] === group)));
+const founderCenters = (points = axes.scores) =>
+  GROUP_SIZES.map((_, group) => center(points.filter((_, i) => groupOf[i] === group)));
+/** Founders as the map shows them. */
+const scaledScores = (map: Axes, founderScale: number[]) =>
+  map.scores.map((p) => p.map((v, k) => v * founderScale[k]));
 function expectClose(actual: Point[], expected: Point[], within = 1e-5) {
   expect(actual).toHaveLength(expected.length);
   actual.forEach((p, i) => p.forEach((v, k) => expect(Math.abs(v - expected[i][k])).toBeLessThan(within)));
@@ -69,13 +72,14 @@ describe("selectMarkers", () => {
 
 describe("fitAxes", () => {
   it("separates the groups", () => {
-    const centers = founderCenters();
+    const shown = scaledScores(axes, leaveOneOut(dogs, markers, axes).founderScale);
+    const centers = founderCenters(shown);
     const between = Math.min(
       distance(centers[0], centers[1]),
       distance(centers[0], centers[2]),
       distance(centers[1], centers[2])
     );
-    const within = Math.max(...axes.scores.map((s, i) => distance(s, centers[groupOf[i]])));
+    const within = Math.max(...shown.map((s, i) => distance(s, centers[groupOf[i]])));
     expect(between).toBeGreaterThan(3 * within);
   });
 
@@ -131,19 +135,70 @@ describe("fitAxes", () => {
 });
 
 describe("leaveOneOut", () => {
-  it("corrects the pull toward the center", () => {
-    const { scale, medianError } = leaveOneOut(dogs, markers, axes);
-    console.log("40 founders", { markers: markers.length, scale, medianError });
-    expect(scale[0]).toBeGreaterThan(1);
-    expect(medianError).toBeGreaterThan(0);
-    expect(medianError).toBeLessThan(0.5);
-    founderCenters().forEach((target, group) => {
-      const placed = Array.from({ length: 10 }, (_, i) =>
-        project(syntheticDog({ seed: 5000 + 100 * group + i, group }).codes, markers, axes)
+  const result = leaveOneOut(dogs, markers, axes);
+  const newcomers = [0, 1, 2].map((group) =>
+    Array.from({ length: 10 }, (_, i) =>
+      project(syntheticDog({ seed: 5000 + 100 * group + i, group }).codes, markers, axes)
+    )
+  );
+  const spread = (points: Point[], k: number) => {
+    const middle = center(points)[k];
+    return Math.sqrt(points.reduce((sum, p) => sum + (p[k] - middle) ** 2, 0) / points.length);
+  };
+
+  it("pulls founders in to where new dogs of their group land", () => {
+    console.log("40 founders, three groups", { markers: markers.length, ...result });
+    expect(result.founderScale[0]).toBeGreaterThan(0.5);
+    expect(result.founderScale[0]).toBeLessThan(1);
+    expect(result.medianError).toBeGreaterThan(0);
+    expect(result.medianError).toBeLessThan(0.5);
+    const unscaled = founderCenters();
+    const scaled = founderCenters(scaledScores(axes, result.founderScale));
+    newcomers.forEach((placed, group) => {
+      expect(distance(center(placed), scaled[group])).toBeLessThan(
+        distance(center(placed), unscaled[group])
       );
-      const scaled = placed.map((p) => p.map((v, k) => v * scale[k]));
-      expect(distance(center(scaled), target)).toBeLessThan(distance(center(placed), target));
     });
+  });
+
+  it("flattens an axis with no real structure instead of flinging dogs about", () => {
+    // Three groups need only two axes, so the third is noise among the founders.
+    expect(result.founderScale[2]).toBeLessThan(0.2);
+    const founderPoints = scaledScores(axes, result.founderScale);
+    const newPoints = newcomers.flat();
+    const across = spread(founderPoints, 0);
+    expect(spread(founderPoints, 2)).toBeLessThan(0.1 * across);
+    expect(spread(newPoints, 2)).toBeLessThan(0.1 * across);
+    const reach = Math.max(...founderPoints.map((p) => Math.hypot(...p)));
+    for (const p of newPoints) expect(Math.hypot(...p)).toBeLessThan(1.5 * reach);
+  });
+
+  it("keeps every axis when all three are real, with new dogs spread like the founders", () => {
+    const family = (group: number, seed: number, size: number) =>
+      Array.from({ length: size }, (_, i) => syntheticDog({ seed: seed + i, group }).codes);
+    const four = [0, 1, 2, 3].flatMap((group) => family(group, 2000 * (group + 1), 10));
+    const chosen = selectMarkers(four, chrom, pos);
+    const fit = fitAxes(four, chosen);
+    const { founderScale } = leaveOneOut(four, chosen, fit);
+    console.log("40 founders, four groups", { founderScale });
+    const shown = scaledScores(fit, founderScale);
+    const later = [0, 1, 2, 3].flatMap((group) =>
+      family(group, 9000 + 100 * group, 10).map((codes) => project(codes, chosen, fit))
+    );
+    [0, 1, 2].forEach((k) => {
+      expect(founderScale[k]).toBeGreaterThan(0.5);
+      expect(spread(later, k) / spread(shown, k)).toBeGreaterThan(0.85);
+      expect(spread(later, k) / spread(shown, k)).toBeLessThan(1.15);
+    });
+  });
+
+  it("measures the axes as they are after alignment", () => {
+    const moved = (p: Point) => [-p[0], p[2], p[1]];
+    const aligned = alignAxes(axes, axes.scores.map(moved));
+    const after = leaveOneOut(dogs, markers, aligned);
+    const { founderScale } = result;
+    expectClose([after.founderScale], [[founderScale[0], founderScale[2], founderScale[1]]]);
+    expect(after.medianError).toBeCloseTo(result.medianError, 5);
   });
 
   it("agrees with refitting from scratch without each founder", () => {
@@ -158,28 +213,37 @@ describe("leaveOneOut", () => {
       const origin = center(target);
       return project(left, few, refit).map((v, k) => v + origin[k]);
     });
-    const scale = [0, 1, 2].map(
-      (k) =>
+    const scale = [0, 1, 2].map((k) => {
+      const slope =
         placed.reduce((sum, p, i) => sum + p[k] * full.scores[i][k], 0) /
-        placed.reduce((sum, p) => sum + p[k] ** 2, 0)
-    );
+        full.scores.reduce((sum, s) => sum + s[k] ** 2, 0);
+      return Math.min(1, Math.max(0, slope));
+    });
     const median = (values: number[]) => {
       const sorted = [...values].sort((a, b) => a - b);
       return (sorted[(sorted.length - 1) >> 1] + sorted[sorted.length >> 1]) / 2;
     };
     const error = median(
-      placed.map((p, i) => distance(p.map((v, k) => v * scale[k]), full.scores[i]))
+      placed.map((p, i) => distance(full.scores[i].map((v, k) => v * scale[k]), p))
     );
-    const result = leaveOneOut(gappy, few, full);
-    expectClose([result.scale], [scale], 1e-4);
-    expect(result.medianError).toBeCloseTo(error / median(full.scores.map((s) => Math.hypot(...s))), 4);
+    const fast = leaveOneOut(gappy, few, full);
+    expectClose([fast.founderScale], [scale], 1e-4);
+    expect(fast.medianError).toBeCloseTo(error / median(placed.map((p) => Math.hypot(...p))), 4);
   });
 
   it("copes with the smallest founding group", () => {
     const four = dogs.slice(0, 4);
-    const { scale, medianError } = leaveOneOut(four, markers, fitAxes(four, markers));
-    expect([...scale, medianError].every(Number.isFinite)).toBe(true);
+    const { founderScale, medianError } = leaveOneOut(four, markers, fitAxes(four, markers));
+    expect([...founderScale, medianError].every(Number.isFinite)).toBe(true);
     expect(() => leaveOneOut(dogs.slice(0, 3), markers, axes)).toThrow("at least 4 dogs");
+  });
+
+  it("refuses founders that all land at the center", () => {
+    const same = Array<Uint8Array>(4).fill(g("AC AC"));
+    const fit = fitAxes(columns("AA CC AA CC", "AA CC AA CC"), [0, 1]);
+    // No fit of real dogs does this, so the founders' positions are zeroed by hand.
+    const flat = { ...fit, scores: fit.scores.map(() => [0, 0, 0]) };
+    expect(() => leaveOneOut(same, [0, 1], flat)).toThrow("barely differ");
   });
 });
 

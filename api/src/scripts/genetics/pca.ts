@@ -225,7 +225,7 @@ const turn = (point: number[], r: number[][]): Triple =>
 /**
  * Turns a map to lie as close as possible to `target`, positions of the same founders in the same
  * order. Only rotates or reflects: the result stays centred on its own founders, because `project`
- * and the correction from `leaveOneOut` are both measured from that origin.
+ * and the founder scale from `leaveOneOut` are both measured from that origin.
  *
  * A rotated axis mixes the old ones, so `varianceShare` becomes the share of the founders' variance
  * lying along each new axis. The three still add up to the same, but need not be in order.
@@ -256,19 +256,26 @@ function median(numbers: number[]): number {
 }
 
 /**
- * How far dogs that are not founders are pulled toward the center. Each founder in turn is left out,
- * the axes are refitted without it and lined up with the full map, and it is placed like a new dog.
- * `scale` is what to multiply a new dog's position by, per axis; `medianError` is the typical
- * distance still left after that, relative to the founders' typical distance from the center.
+ * Founders sit further out on the map than a dog that had no part in fitting it, because the axes
+ * follow their own quirks. This measures by how much: each founder in turn is left out, the axes
+ * are refitted without it and lined up with the full map, and it is placed like a new dog.
  *
- * `axes` must have been fitted to these dogs and markers. A refit's dogs-by-dogs matrix is worked
+ * `founderScale` is, per axis, how much of a founder's position survives that: the slope of
+ * left-out position on full score, kept within 0 to 1. The map shows founders at their score times
+ * this, and every other dog where `project` puts it. An axis with no real structure comes out near
+ * 0, so the founders go flat on it. `medianError` is the typical distance from a founder's scaled
+ * score to its left-out position, relative to the typical left-out distance from the center; it
+ * throws if that typical distance is 0, as then there is nothing to measure against.
+ *
+ * `axes` must have been fitted to these dogs and markers, and already aligned if they are going to
+ * be, since the scale belongs to the axes as they are. A refit's dogs-by-dogs matrix is worked
  * out from the full one, by correcting for how the means move, not from the genotypes again.
  */
 export function leaveOneOut(
   dogs: Uint8Array[],
   markers: number[],
   axes: Axes
-): { scale: Triple; medianError: number } {
+): { founderScale: Triple; medianError: number } {
   requireEnough(dogs);
   const n = dogs.length;
   const m = markers.length;
@@ -328,14 +335,18 @@ export function leaveOneOut(
     return turn(projected, rotation(scores, target)).map((v, k) => v + origin[k]);
   });
 
-  // Least squares through the origin, which is how the scale is applied.
-  const scale = [0, 1, 2].map((k) => {
-    const squares = placed.reduce((sum, p) => sum + p[k] ** 2, 0);
-    return squares ? placed.reduce((sum, p, i) => sum + p[k] * axes.scores[i][k], 0) / squares : 1;
+  // Least squares through the origin, which is how the scale is applied. Regressing this way
+  // round divides by the founders' own spread, which is never close to 0 on an axis that exists.
+  const founderScale = [0, 1, 2].map((k) => {
+    const squares = axes.scores.reduce((sum, s) => sum + s[k] ** 2, 0);
+    if (!squares) return 0;
+    const slope = placed.reduce((sum, p, i) => sum + p[k] * axes.scores[i][k], 0) / squares;
+    return Math.min(1, Math.max(0, slope));
   }) as Triple;
   const errors = placed.map((p, i) =>
-    Math.hypot(...p.map((v, k) => v * scale[k] - axes.scores[i][k]))
+    Math.hypot(...p.map((v, k) => axes.scores[i][k] * founderScale[k] - v))
   );
-  const spread = median(axes.scores.map((s) => Math.hypot(...s)));
-  return { scale, medianError: median(errors) / spread };
+  const spread = median(placed.map((p) => Math.hypot(...p)));
+  if (!spread) throw new Error("Left-out dogs all land at the center: the founders barely differ");
+  return { founderScale, medianError: median(errors) / spread };
 }
