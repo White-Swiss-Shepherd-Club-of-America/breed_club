@@ -16,13 +16,16 @@
  * To anyone without the access a route needs, a dog looks like one that does not
  * exist. Access is checked before the request body or any DNA table is read.
  *
+ * A listed parent's result waits for the club's approval of the dog: until then its
+ * submitter can change the listed parents and would learn about one dog after another.
+ *
  * On the map, a dog the viewer may not see is a bare point: no name, id or anything
  * else that tells it from the others, in an order that changes with every request.
  */
 import { Hono, type Context } from "hono";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
-import type { AuthContext } from "@breed-club/shared";
+import { hasPermission, type AuthContext } from "@breed-club/shared";
 import { compareDogs, percentileOf } from "@breed-club/shared/genetics";
 import type { Env } from "../lib/types.js";
 import type { Database } from "../db/client.js";
@@ -132,6 +135,16 @@ const storedPosition = {
   z: dogGeneticResults.z,
 };
 
+/**
+ * The listed parents as this viewer may hear of them. While the dog is not
+ * approved, every one reads as not yet checked, unless the viewer sees all dogs.
+ */
+async function parentsFor(c: AppContext, dogId: string, approved: boolean) {
+  const parents = await getParentStatuses(c.get("db"), dogId);
+  if (approved || hasPermission(c.get("auth")!, "genetics:view_all")) return parents;
+  return parents.map((parent) => ({ ...parent, status: "pending" as const, outcome: null }));
+}
+
 /** Brings parent checks up to date. A failure never fails the request. */
 const checkParents = (c: AppContext, dogId?: string) =>
   runNeededParentChecks(c.get("db"), c.get("clubId"), {
@@ -186,8 +199,9 @@ async function view(c: AppContext, dogId: string, canManage: boolean) {
         .from(geneticMaps)
         .where(isActiveMap(c))
     : [];
+  const approved = row?.status === "approved";
   // Said only of a dog the map page will show.
-  const onMap = row?.status === "approved" && positionOn(map, row.position);
+  const onMap = approved && positionOn(map, row.position);
 
   return c.json({
     hasDna: !!row,
@@ -206,7 +220,7 @@ async function view(c: AppContext, dogId: string, canManage: boolean) {
           }
         : null,
     placement: onMap ? { mapLabel: map.label, preliminary: map.preliminary } : null,
-    parents: await getParentStatuses(c.get("db"), dogId),
+    parents: await parentsFor(c, dogId, approved),
   });
 }
 

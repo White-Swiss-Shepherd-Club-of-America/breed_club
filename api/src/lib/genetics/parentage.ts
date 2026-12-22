@@ -18,6 +18,7 @@ import {
 import type { Database } from "../../db/client.js";
 import { dogGenotypes, dogs, geneticMarkerLists, parentageChecks } from "../../db/schema.js";
 import { notFound } from "../errors.js";
+import { shuffle } from "./shuffle.js";
 import { FINGERPRINT_MARKERS, loadLocations } from "./store.js";
 
 export type Role = "sire" | "dam";
@@ -198,15 +199,6 @@ export class GenotypeCache {
   }
 }
 
-/** In random order, so that dogs whose check always fails cannot use up every run. */
-function shuffle<T>(items: T[]): T[] {
-  for (let i = items.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [items[i], items[j]] = [items[j], items[i]];
-  }
-  return items;
-}
-
 /** Compares a dog with its listed parents and stores the result. Returns 1 if stored. */
 async function checkChild(db: Database, child: Child, cache: GenotypeCache): Promise<number> {
   const dog = cache.get(child.id);
@@ -317,6 +309,7 @@ export async function runNeededParentChecks(
       dogId ? or(eq(dogs.id, dogId), eq(dogs.sire_id, dogId), eq(dogs.dam_id, dogId)) : undefined
     )
   );
+  // In random order, so that dogs whose check always fails cannot use up every run.
   const needed = shuffle(children.filter(needsCheck))
     .sort((a, b) => Number(b.id === dogId) - Number(a.id === dogId))
     .slice(0, limit);

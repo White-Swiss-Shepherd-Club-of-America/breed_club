@@ -436,6 +436,9 @@ describe.skipIf(!hasDb)("map and comparison", () => {
       };
       const plain = await fetchMap("");
       expect(plain.status).toBe(200);
+      // This club's approved dogs only: the other club's dog is in neither number.
+      expect(plain.body.points).toHaveLength(4);
+      expect(plain.body).toMatchObject({ collected: 5, waiting: 1 });
       const ignored = [
         "",
         "nonsense",
@@ -577,6 +580,24 @@ describe.skipIf(!hasDb)("map and comparison", () => {
         sharedPct: null,
         percentile: null,
         comparable: false,
+      });
+    });
+
+    it("compares two dogs still waiting on the same earlier core list", async () => {
+      const earlier = await markerList(dnaA);
+      const a = await newDog();
+      await giveDna(a, dnaA, earlier);
+      const b = await newDog();
+      await giveDna(b, dnaB, earlier);
+      // A list with fewer markers has since become the core.
+      const smaller = syntheticDog({ seed: 43, markers: MARKERS / 2 });
+      await giveDna(await newDog(), smaller, await markerList(smaller));
+      expect((await store.getCoreList(db))!.id).not.toBe(earlier);
+
+      expect(await compare("owner", a, b)).toEqual({
+        sharedPct: expected,
+        percentile: null,
+        comparable: true,
       });
     });
 

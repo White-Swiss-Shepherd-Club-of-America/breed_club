@@ -391,6 +391,87 @@ describe.skipIf(!hasDb)("parent checks", () => {
     });
   });
 
+  describe("a dog the club has not approved", () => {
+    /** The whole response, with the listed parents' names blanked. */
+    async function seen(dogId: string) {
+      const res = await call("GET", `/dogs/${dogId}`, "owner");
+      const body = (await res.json()) as { parents: parentage.ParentStatus[] };
+      for (const parent of body.parents) parent.parentName = "";
+      return { status: res.status, body };
+    }
+    const hidden = { parentName: "", status: "pending", outcome: null };
+    const approve = (id: string) =>
+      db.update(dogs).set({ status: "approved" }).where(eq(dogs.id, id));
+
+    it("tells its owner nothing about a listed parent, whatever is on file", async () => {
+      const sire = await dogWith(sireDna);
+      const brother = await dogWith(brotherDna);
+      const bare = await newDog();
+      const pup = await dogWith(pupDna, { status: "pending" });
+      const responses = [];
+      for (const listed of [sire, brother, bare]) {
+        await relist(pup, { sire_id: listed });
+        responses.push(await seen(pup));
+      }
+      expect(responses[0].status).toBe(200);
+      expect(responses[0].body.parents).toEqual([{ role: "sire", ...hidden }]);
+      expect(responses[1]).toEqual(responses[0]);
+      expect(responses[2]).toEqual(responses[0]);
+    });
+
+    it("says the same of a dam and of both parents together", async () => {
+      const notTheSire = await dogWith(damDna);
+      const dam = await dogWith(damDna);
+      const pup = await dogWith(pupDna, {
+        status: "rejected",
+        sire_id: notTheSire,
+        dam_id: dam,
+      });
+      expect((await seen(pup)).body.parents).toEqual([
+        { role: "sire", ...hidden },
+        { role: "dam", ...hidden },
+      ]);
+    });
+
+    it("shows a genetics viewer the results and the mismatch in the review list", async () => {
+      const sire = await dogWith(sireDna);
+      const brother = await dogWith(brotherDna);
+      const bare = await newDog();
+      const pup = await dogWith(pupDna, { status: "pending", sire_id: sire });
+      for (const [listed, status] of [
+        [sire, "consistent"],
+        [brother, "mismatch"],
+        [bare, "no_dna"],
+      ]) {
+        await relist(pup, { sire_id: listed });
+        expect(await parents(pup, "viewer")).toMatchObject([{ status }]);
+        expect(await parents(pup, "admin")).toMatchObject([{ status }]);
+      }
+      await relist(pup, { sire_id: brother });
+      expect(await review()).toMatchObject([{ dog: { id: pup }, verdict: "mismatch" }]);
+    });
+
+    it("shows its owner the result and the review once it is approved", async () => {
+      const brother = await dogWith(brotherDna);
+      const pup = await dogWith(pupDna, { status: "pending", sire_id: brother });
+      const [check] = await review();
+      expect((await patch(check.id, { outcome: "wrong_pedigree" })).status).toBe(200);
+
+      expect((await seen(pup)).body.parents).toEqual([{ role: "sire", ...hidden }]);
+      const changed = await call("PATCH", `/dogs/${pup}/consent`, "owner", {
+        researchConsent: true,
+      });
+      expect(await changed.json()).toMatchObject({
+        parents: [{ status: "pending", outcome: null }],
+      });
+
+      await approve(pup);
+      expect(await parents(pup)).toMatchObject([
+        { status: "mismatch", outcome: "wrong_pedigree" },
+      ]);
+    });
+  });
+
   describe("both parents", () => {
     /** The "sire" was sent the dam's file: fine one at a time, impossible together. */
     async function damTwice() {
