@@ -32,10 +32,67 @@ const FIELD =
 const LINK =
   "underline rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-900";
 
+/** A field being edited, and the stored value the edit started from. "" is none. */
+interface Edit<T extends string> {
+  from: T;
+  to: T;
+}
+
 /** What a reviewer has changed in a row and not yet saved. */
 interface Draft {
-  outcome?: ReviewOutcome | "";
-  note?: string;
+  outcome?: Edit<ReviewOutcome | "">;
+  note?: Edit<string>;
+}
+
+const stored = (check: ParentCheck) => ({
+  outcome: check.outcome ?? ("" as const),
+  note: check.note ?? "",
+});
+
+/** A note typed and then put back is no change. */
+const changed = (edit: Edit<string> | undefined) => !!edit && edit.to.trim() !== edit.from;
+
+/** A save that was refused because someone else had changed the check. */
+interface Conflict {
+  noteChanged: boolean;
+  /** The list could not be fetched again to show what is stored now. */
+  unloaded?: boolean;
+}
+
+/** The draft with one field edited. An edit back to where it began is dropped. */
+function withEdit<F extends keyof Draft>(
+  draft: Draft | undefined,
+  field: F,
+  from: NonNullable<Draft[F]>["from"],
+  to: NonNullable<Draft[F]>["to"]
+): Draft {
+  const start = draft?.[field]?.from ?? from;
+  return { ...draft, [field]: to === start ? undefined : { from: start, to } };
+}
+
+/** What is left of an edit once what was sent from it has been saved. */
+function resumed<T extends string>(now: Edit<T> | undefined, sent: Edit<T> | undefined) {
+  if (!sent) return now;
+  // Edited again while saving: that edit starts from what was just saved.
+  return now && now !== sent ? { from: sent.to.trim() as T, to: now.to } : undefined;
+}
+
+const afterSave = (now: Draft, sent: Draft): Draft => ({
+  outcome: resumed(now.outcome, sent.outcome),
+  note: resumed(now.note, sent.note),
+});
+
+/** The same edits, now starting from what is stored. */
+function rebased(draft: Draft, check: ParentCheck): Draft {
+  const now = stored(check);
+  const next: Draft = {};
+  if (draft.outcome && draft.outcome.to !== now.outcome) {
+    next.outcome = { from: now.outcome, to: draft.outcome.to };
+  }
+  if (draft.note && draft.note.to.trim() !== now.note) {
+    next.note = { from: now.note, to: draft.note.to };
+  }
+  return next;
 }
 
 interface Message {
@@ -52,6 +109,8 @@ export function ParentageReviewPage() {
   /** The one row showing other dogs that fit: each look is costly. */
   const [fitsId, setFitsId] = useState<string>();
   const [message, setMessage] = useState<Message>();
+  const [conflicts, setConflicts] = useState<Record<string, Conflict>>({});
+  const [reviewedOpen, setReviewedOpen] = useState(false);
   const messageBox = useRef<HTMLDivElement>(null);
 
   // A saved row can move or vanish, taking the keyboard focus with it.
@@ -59,22 +118,36 @@ export function ParentageReviewPage() {
     if (message) messageBox.current?.focus({ preventScroll: true });
   }, [message]);
 
+  const checkGone = (check: ParentCheck) =>
+    setMessage({
+      text: `The check for ${check.dog.name} has changed since this list was loaded, so your choice and note were not saved. The list has been refreshed.`,
+      failed: true,
+    });
+
   const row = (check: ParentCheck) => (
     <CheckRow
       key={check.id}
       check={check}
       draft={drafts[check.id]}
-      onDraft={(change) =>
-        setDrafts((all) => ({ ...all, [check.id]: { ...all[check.id], ...change } }))
+      onDraft={(field, value) =>
+        setDrafts((all) => ({
+          ...all,
+          [check.id]: withEdit(all[check.id], field, stored(check)[field], value),
+        }))
       }
+      conflict={conflicts[check.id]}
       showFits={fitsId === check.id}
       onShowFits={(show) => setFitsId(show ? check.id : undefined)}
-      onSaving={() => setMessage(undefined)}
+      onSaving={() => {
+        setMessage(undefined);
+        setConflicts(({ [check.id]: _, ...rest }) => rest);
+      }}
       onSaved={(sent, outcome) => {
         // Anything typed while saving stays.
-        setDrafts(({ [check.id]: now, ...rest }) =>
-          now === sent ? rest : { ...rest, [check.id]: now }
-        );
+        setDrafts((all) => ({
+          ...all,
+          [check.id]: afterSave(all[check.id] ?? {}, sent),
+        }));
         const pair = `${check.dog.name} and listed ${check.role} ${check.parent.name}`;
         setMessage({
           text: outcome
@@ -83,11 +156,28 @@ export function ParentageReviewPage() {
         });
       }}
       onChanged={() => {
-        setMessage({
-          text: `The check for ${check.dog.name} has changed since this list was loaded, so your choice and note were not saved. The list has been refreshed.`,
-          failed: true,
-        });
+        checkGone(check);
         void refetch();
+      }}
+      onConflict={async (sent) => {
+        const result = await refetch();
+        if (result.isError) {
+          setConflicts((all) => ({
+            ...all,
+            [check.id]: { noteChanged: false, unloaded: true },
+          }));
+          return;
+        }
+        const fresh = result.data?.checks.find((c) => c.id === check.id);
+        if (!fresh) return checkGone(check);
+        setDrafts((all) => ({
+          ...all,
+          [check.id]: rebased(all[check.id] ?? {}, fresh),
+        }));
+        const noteChanged = !!sent.note && sent.note.from !== stored(fresh).note;
+        setConflicts((all) => ({ ...all, [check.id]: { noteChanged } }));
+        // The row may have moved there, and it must be seen.
+        if (fresh.outcome) setReviewedOpen(true);
       }}
       onRefresh={() => void refetch()}
     />
@@ -164,7 +254,11 @@ export function ParentageReviewPage() {
               )
           )}
           {reviewed.length > 0 && (
-            <details className="space-y-3">
+            <details
+              className="space-y-3"
+              open={reviewedOpen}
+              onToggle={(event) => setReviewedOpen(event.currentTarget.open)}
+            >
               <summary className="cursor-pointer rounded text-lg font-semibold text-gray-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-900">
                 Reviewed ({reviewed.length})
               </summary>
@@ -182,15 +276,15 @@ function Guide() {
     <div className="rounded-xl border border-gray-200 bg-white p-4 space-y-2 text-sm text-gray-700">
       <h2 className="font-semibold text-gray-900">How to read the figures</h2>
       <p>
-        <span className="font-medium">Cannot be parent and pup:</span> the share of DNA markers
-        where the dog and the listed parent have no letter in common. Below {CONSISTENT_BELOW}%
-        fits, {CONSISTENT_BELOW}% to {MISMATCH_ABOVE}% is unclear, above {MISMATCH_ABOVE}% is a
-        mismatch.
+        <span className="font-medium">Markers that rule out parent and pup:</span> the share of DNA
+        markers where the dog and the listed parent have no letter in common. Below{" "}
+        {CONSISTENT_BELOW}% fits, {CONSISTENT_BELOW}% to {MISMATCH_ABOVE}% is unclear, above{" "}
+        {MISMATCH_ABOVE}% is a mismatch.
       </p>
       <p>
-        <span className="font-medium">Cannot come from the listed sire and dam together:</span> the
-        share of markers where the dog cannot have got one letter from each of them. Shown when
-        both have DNA on file. Above {TRIO_LIMIT_PCT}%, they cannot both be right.
+        <span className="font-medium">Markers that do not fit the sire and dam together:</span> the
+        share of markers where the dog cannot have got one letter from each of them. Shown when both
+        have DNA on file. Above {TRIO_LIMIT_PCT}%, a file is wrong or at least one listed parent is.
       </p>
     </div>
   );
@@ -200,46 +294,59 @@ function CheckRow({
   check,
   draft,
   onDraft,
+  conflict,
   showFits,
   onShowFits,
   onSaving,
   onSaved,
   onChanged,
+  onConflict,
   onRefresh,
 }: {
   check: ParentCheck;
   draft: Draft | undefined;
-  onDraft(change: Draft): void;
+  onDraft(field: keyof Draft, value: string): void;
+  conflict: Conflict | undefined;
   showFits: boolean;
   onShowFits(show: boolean): void;
   onSaving(): void;
-  onSaved(sent: Draft | undefined, outcome: ReviewOutcome | null): void;
+  onSaved(sent: Draft, outcome: ReviewOutcome | null): void;
   /** The check is no longer the current one. */
   onChanged(): void;
+  /** Someone else changed a field that was sent. */
+  onConflict(sent: Draft): Promise<void>;
   onRefresh(): void;
 }) {
   const review = useReviewParentage();
   const [saveError, setSaveError] = useState<string>();
   const id = useId();
   const { dog, parent, role } = check;
-  const outcome = draft?.outcome ?? check.outcome ?? "";
-  const note = draft?.note ?? check.note ?? "";
-  const unsaved = outcome !== (check.outcome ?? "") || note.trim() !== (check.note ?? "");
+  const outcome = draft?.outcome?.to ?? stored(check).outcome;
+  const note = draft?.note?.to ?? stored(check).note;
+  const unsaved = changed(draft?.outcome) || changed(draft?.note);
 
   const save = async () => {
-    if (review.isPending) return;
+    if (review.isPending || !draft) return;
+    const sent: Draft = {
+      outcome: changed(draft.outcome) ? draft.outcome : undefined,
+      note: changed(draft.note) ? draft.note : undefined,
+    };
     setSaveError(undefined);
     onSaving();
     try {
-      await review.mutateAsync({
+      const saved = await review.mutateAsync({
         checkId: check.id,
-        outcome: outcome || null,
-        // An untouched note is left out, so another reviewer's newer one is kept.
-        note: draft?.note,
+        ...(sent.outcome && {
+          outcome: sent.outcome.to || null,
+          previousOutcome: sent.outcome.from || null,
+        }),
+        ...(sent.note && { note: sent.note.to, previousNote: sent.note.from }),
       });
-      onSaved(draft, outcome || null);
+      onSaved(sent, saved.outcome);
     } catch (error) {
-      if (error instanceof ApiRequestError && error.status === 404) onChanged();
+      const status = error instanceof ApiRequestError ? error.status : undefined;
+      if (status === 404) onChanged();
+      else if (status === 409) await onConflict(sent);
       else setSaveError(errorText(error, "That was not saved. Try again."));
     }
   };
@@ -263,9 +370,7 @@ function CheckRow({
         </h3>
         <span
           className={`rounded-full px-2 py-0.5 text-xs font-medium ${
-            check.verdict === "mismatch"
-              ? "bg-red-100 text-red-800"
-              : "bg-amber-100 text-amber-800"
+            check.verdict === "mismatch" ? "bg-red-100 text-red-800" : "bg-amber-100 text-amber-800"
           }`}
         >
           {check.verdict === "mismatch" ? "Mismatch" : "Unclear"}
@@ -275,19 +380,19 @@ function CheckRow({
       <div className="text-sm text-gray-700">
         <dl>
           <div>
-            <dt className="inline">Cannot be parent and pup: </dt>
+            <dt className="inline">Markers that rule out parent and pup: </dt>
             <dd className="inline font-semibold text-gray-900">{percent(check.oppositePct)}</dd>
           </div>
           {check.trioPct !== null && (
             <div>
-              <dt className="inline">Cannot come from the listed sire and dam together: </dt>
+              <dt className="inline">Markers that do not fit the sire and dam together: </dt>
               <dd className="inline font-semibold text-gray-900">{percent(check.trioPct)}</dd>
             </div>
           )}
         </dl>
         <p className="mt-1">
           {flaggedByTrio(check.verdict, check.oppositePct)
-            ? `This ${role} fits on its own. Flagged because of the second figure: the listed sire and dam do not fit together.`
+            ? `This ${role} fits on its own. Flagged because of the second figure: the listed sire and dam do not fit together. A mixed-up file can cause this, as can a wrong listed parent.`
             : check.verdict === "mismatch"
               ? `Flagged because of the first figure: it is above ${MISMATCH_ABOVE}%.`
               : `Flagged because of the first figure: it is between ${CONSISTENT_BELOW}% and ${MISMATCH_ABOVE}%.`}
@@ -314,7 +419,7 @@ function CheckRow({
           id={`${id}-outcome`}
           aria-describedby={`${id}-effect`}
           value={outcome}
-          onChange={(event) => onDraft({ outcome: event.target.value as ReviewOutcome | "" })}
+          onChange={(event) => onDraft("outcome", event.target.value)}
           className={FIELD}
         >
           <option value="">
@@ -327,8 +432,8 @@ function CheckRow({
           ))}
         </select>
         <p id={`${id}-effect`} className="text-sm text-gray-600">
-          The dog's owner sees the outcome (once the club has approved the dog), but not the note
-          or the other dogs. Recording an outcome does not change the pedigree or any file.
+          The dog's owner sees the outcome (once the club has approved the dog), but not the note or
+          the other dogs. Recording an outcome does not change the pedigree or any file.
         </p>
         <label htmlFor={`${id}-note`} className="block text-sm font-medium text-gray-900">
           Note for reviewers
@@ -338,7 +443,7 @@ function CheckRow({
           rows={2}
           maxLength={NOTE_MAX}
           value={note}
-          onChange={(event) => onDraft({ note: event.target.value })}
+          onChange={(event) => onDraft("note", event.target.value)}
           className={FIELD}
         />
         <button
@@ -349,6 +454,7 @@ function CheckRow({
         >
           {review.isPending ? "Saving…" : "Save"}
         </button>
+        {conflict && <ConflictNotice check={check} conflict={conflict} unsaved={unsaved} />}
         {saveError && (
           <p role="alert" className="text-sm text-red-700">
             {saveError}
@@ -359,29 +465,67 @@ function CheckRow({
   );
 }
 
+function ConflictNotice({
+  check,
+  conflict,
+  unsaved,
+}: {
+  check: ParentCheck;
+  conflict: Conflict;
+  unsaved: boolean;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  // The row may have moved to the other list: bring the reviewer to it.
+  useEffect(() => box.current?.focus(), []);
+
+  return (
+    <div
+      ref={box}
+      tabIndex={-1}
+      role="alert"
+      className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-800 focus-visible:outline-2 focus-visible:outline-gray-900"
+    >
+      <p>
+        Someone else changed this check, so nothing was saved.{" "}
+        {conflict.unloaded
+          ? "We couldn't load what it says now. What you entered is still here, and Save will try again."
+          : check.outcome
+            ? `The outcome is now: ${OUTCOMES[check.outcome]}.`
+            : "It now has no outcome."}
+      </p>
+      {conflict.noteChanged && (
+        <p>{check.note ? `Their note: “${check.note}”` : "They removed the note."}</p>
+      )}
+      {!conflict.unloaded && unsaved && (
+        <p>What you entered is still here. Press Save again to save it over theirs.</p>
+      )}
+    </div>
+  );
+}
+
 function Fits({ checkId, onRefresh }: { checkId: string; onRefresh(): void }) {
   const { data, error, refetch } = useParentFits(checkId, true);
-  const changed = error instanceof ApiRequestError && error.status === 404;
+  const gone = error instanceof ApiRequestError && error.status === 404;
 
   return (
     <div aria-live="polite" className="space-y-2 text-sm text-gray-700">
       {!data && !error && <p>Looking…</p>}
       {error && (
         <>
-          <p className="text-red-700">
-            {changed
+          <p role="alert" className="text-red-700">
+            {gone
               ? "This check has changed since the list was loaded."
               : errorText(error, "We couldn't look for other dogs.")}
           </p>
-          <button type="button" className={BUTTON} onClick={changed ? onRefresh : () => refetch()}>
-            {changed ? "Refresh the list" : "Try again"}
+          <button type="button" className={BUTTON} onClick={gone ? onRefresh : () => refetch()}>
+            {gone ? "Refresh the list" : "Try again"}
           </button>
         </>
       )}
       {data && !error && (
         <>
           {data.fits.length === 0 ? (
-            <p>No other dog on file fits.</p>
+            <p>The search found no other dog that fits.</p>
           ) : (
             <ul className="list-disc pl-5">
               {data.fits.map((dog) => (
@@ -394,9 +538,11 @@ function Fits({ checkId, onRefresh }: { checkId: string; onRefresh(): void }) {
             </ul>
           )}
           <p className="text-gray-600">
-            This only covers dogs with DNA on file whose recorded sex and birth date allow it, and
-            a dog that fits is not proof: a close relative of the true parent can sometimes fit
-            too.
+            Only dogs with DNA on file whose recorded sex and birth date allow it are considered,
+            and some are not compared, for example dogs tested with a different set of markers. Each
+            is compared on its own, not together with the other listed parent. A name is not proof:
+            a close relative of the true parent (or an unrecorded pup, when birth dates are missing)
+            can fit too.
           </p>
         </>
       )}

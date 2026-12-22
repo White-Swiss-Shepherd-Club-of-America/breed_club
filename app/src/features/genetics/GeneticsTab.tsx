@@ -289,14 +289,18 @@ function Parents({
             </span>
             <p>
               {status === "mismatch"
-                ? `This dog's DNA does not fit its listed ${role}, ${parentName}. A mixed-up file is a common cause. ${
-                    canManage
-                      ? "Check the sample number against your Embark account and replace the file if it is wrong. If the file is right, contact the club."
-                      : approved
-                        ? "The dog's owner sees this too."
-                        : "The owner sees this once the club approves the dog."
-                  }`
+                ? `This dog's DNA does not fit its listed ${role}, ${parentName}.`
                 : STATUS_WORDS[status]}
+              {/* Once the club has ruled out the file or given up, the advice on files is past. */}
+              {status === "mismatch" &&
+                (!outcome || outcome === "wrong_file") &&
+                ` A mixed-up file is a common cause. ${
+                  canManage
+                    ? "Check the sample number against your Embark account and replace the file if it is wrong. If the file is right, contact the club."
+                    : approved
+                      ? "The dog's owner sees this too."
+                      : "The owner sees this once the club approves the dog."
+                }`}
             </p>
             {outcome && <p>{OUTCOME_WORDS[outcome]}</p>}
           </li>

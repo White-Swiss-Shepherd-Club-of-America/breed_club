@@ -54,6 +54,7 @@ import {
   listParentChecks,
   reviewParentCheck,
   runNeededParentChecks,
+  type ReviewChanges,
 } from "../lib/genetics/parentage.js";
 
 type AppContext = Context<{
@@ -71,10 +72,21 @@ const MAX_REQUEST_BYTES = 40 * 1024 * 1024;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const consentSchema = z.object({ researchConsent: z.boolean() });
-const reviewSchema = z.object({
-  outcome: z.enum(["wrong_file", "wrong_pedigree", "unresolved"]).nullable(),
-  note: z.string().trim().max(2000).optional(),
-});
+const outcomeSchema = z.enum(["wrong_file", "wrong_pedigree", "unresolved"]).nullable();
+/** Only what the reviewer changed, each field with the value it was changed from. */
+const reviewSchema = z
+  .object({
+    outcome: outcomeSchema.optional(),
+    previousOutcome: outcomeSchema.optional(),
+    note: z.string().trim().max(2000).optional(),
+    previousNote: z.string().max(2000).nullable().optional(),
+  })
+  .refine(
+    (r) =>
+      (r.outcome === undefined) === (r.previousOutcome === undefined) &&
+      (r.note === undefined) === (r.previousNote === undefined),
+    "Send each changed field with the value it was changed from"
+  );
 /** Dogs whose parents one request may compare, to stay within the CPU budget. */
 const CHECKS_PER_REQUEST = 5;
 /** The founders a map needs before it is more than preliminary practice. */
@@ -446,9 +458,23 @@ geneticsRoutes.patch("/parentage/:id", requirePermission("genetics:view_all"), a
   const body = await c.req.json().catch(() => {
     throw badRequest("Expected JSON");
   });
-  const review = reviewSchema.parse(body);
-  await reviewParentCheck(c.get("db"), c.get("clubId"), c.get("auth")!.memberId!, id, review);
-  return c.json({ id, outcome: review.outcome });
+  const { outcome, previousOutcome, note, previousNote } = reviewSchema.parse(body);
+  const changes: ReviewChanges = {};
+  if (outcome !== undefined && outcome !== previousOutcome) {
+    changes.outcome = { from: previousOutcome!, to: outcome };
+  }
+  if (note !== undefined && note !== (previousNote ?? "")) {
+    changes.note = { from: previousNote ?? "", to: note };
+  }
+  if (!changes.outcome && !changes.note) throw badRequest("Nothing to change");
+  const stored = await reviewParentCheck(
+    c.get("db"),
+    c.get("clubId"),
+    c.get("auth")!.memberId!,
+    id,
+    changes
+  );
+  return c.json({ id, outcome: stored });
 });
 
 export { geneticsRoutes };

@@ -247,13 +247,17 @@ export function useReviewParentage() {
   const queryClient = useQueryClient();
 
   return useMutation({
+    // Only the changed fields, each with the value it was changed from, so that a
+    // page out of date cannot undo another reviewer's work.
     mutationFn: async ({
       checkId,
       ...review
     }: {
       checkId: string;
-      outcome: ReviewOutcome | null;
+      outcome?: ReviewOutcome | null;
+      previousOutcome?: ReviewOutcome | null;
       note?: string;
+      previousNote?: string;
     }) => {
       const token = await getToken();
       return api.patch<{ id: string; outcome: ReviewOutcome | null }>(

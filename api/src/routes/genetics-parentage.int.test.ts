@@ -184,6 +184,13 @@ describe.skipIf(!hasDb)("parent checks", () => {
   const patch = (id: string, body: unknown, who: Who = "viewer") =>
     call("PATCH", `/parentage/${id}`, who, body);
 
+  /** The first review of a check: nothing was recorded before it. */
+  const record = (outcome: string, note?: string) => ({
+    outcome,
+    previousOutcome: null,
+    ...(note === undefined ? {} : { note, previousNote: null }),
+  });
+
   const fitsRequest = (id: string, who?: Who) => call("GET", `/parentage/${id}/fits`, who);
   async function fitsOf(id: string) {
     const res = await fitsRequest(id, "viewer");
@@ -325,7 +332,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
       const [check] = await storedChecks(pup);
       for (const who of ["stranger", "owner", undefined] as const) {
         const list = await call("GET", "/parentage", who);
-        const change = await call("PATCH", `/parentage/${check.id}`, who, { outcome: "unresolved" });
+        const change = await call("PATCH", `/parentage/${check.id}`, who, record("unresolved"));
         const fits = await fitsRequest(check.id, who);
         for (const res of [list, change, fits]) {
           expect(res.status).toBe(403);
@@ -455,7 +462,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
       const brother = await dogWith(brotherDna);
       const pup = await dogWith(pupDna, { status: "pending", sire_id: brother });
       const [check] = await review();
-      expect((await patch(check.id, { outcome: "wrong_pedigree" })).status).toBe(200);
+      expect((await patch(check.id, record("wrong_pedigree"))).status).toBe(200);
 
       expect((await seen(pup)).body.parents).toEqual([{ role: "sire", ...hidden }]);
       const changed = await call("PATCH", `/dogs/${pup}/consent`, "owner", {
@@ -522,7 +529,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
       const dam = await newDog();
       await relist(pup, { dam_id: dam });
       const [check] = await review();
-      expect((await patch(check.id, { outcome: "unresolved", note: "asked" })).status).toBe(200);
+      expect((await patch(check.id, record("unresolved", "asked"))).status).toBe(200);
       await upload(dam, damDna);
       expect(await statuses(pup)).toEqual({ sire: "mismatch", dam: "consistent" });
       const [after] = await review();
@@ -535,7 +542,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
     it("shows the owner the outcome and never the note or candidates", async () => {
       const { sire, pup } = await wrongSire();
       const [check] = await review();
-      const res = await patch(check.id, { outcome: "wrong_pedigree", note: "  private remark  " });
+      const res = await patch(check.id, record("wrong_pedigree", "  private remark  "));
       expect(res.status).toBe(200);
       const owner = await (await call("GET", `/dogs/${pup}`, "owner")).text();
       expect(owner).toContain('"outcome":"wrong_pedigree"');
@@ -555,18 +562,84 @@ describe.skipIf(!hasDb)("parent checks", () => {
     it("reopens a review", async () => {
       const { pup } = await wrongSire();
       const [check] = await review();
-      await patch(check.id, { outcome: "unresolved", note: "waiting" });
-      expect((await patch(check.id, { outcome: null })).status).toBe(200);
+      await patch(check.id, record("unresolved", "waiting"));
+      const clear = { outcome: null, previousOutcome: "unresolved" };
+      expect((await patch(check.id, clear)).status).toBe(200);
       const [listed] = await review();
       expect(listed).toMatchObject({ outcome: null, note: "waiting" });
       expect((await storedChecks(pup))[0]).toMatchObject({ reviewed_by: null, reviewed_at: null });
+    });
+
+    /** A check the admin has reviewed, after the viewer's page loaded it unreviewed. */
+    async function reviewedByAdmin() {
+      const { pup } = await wrongSire();
+      const [check] = await review();
+      await patch(check.id, record("wrong_file", "theirs"), "admin");
+      const stored = async () => (await storedChecks(pup))[0];
+      return { check, stored, before: await stored() };
+    }
+
+    it("saves a note alone and keeps another reviewer's outcome and name", async () => {
+      const { check, stored, before } = await reviewedByAdmin();
+      const res = await patch(check.id, { note: "mine", previousNote: "theirs" });
+      expect(await res.json()).toEqual({ id: check.id, outcome: "wrong_file" });
+      expect(await stored()).toEqual({ ...before, note: "mine" });
+      expect(before.reviewed_by).toBe(memberId.admin);
+    });
+
+    it.each([
+      ["outcome", record("unresolved")],
+      ["note", { note: "mine", previousNote: null }],
+      [
+        "note, sent with a current outcome",
+        {
+          outcome: "unresolved",
+          previousOutcome: "wrong_file",
+          note: "mine",
+          previousNote: null,
+        },
+      ],
+    ])("saves nothing over a changed %s", async (_, body) => {
+      const { check, stored, before } = await reviewedByAdmin();
+      const res = await patch(check.id, body);
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: { code: "REVIEW_CHANGED" } });
+      expect(await stored()).toEqual(before);
+    });
+
+    it("saves again from the current values", async () => {
+      const { check, stored } = await reviewedByAdmin();
+      const body = {
+        outcome: "unresolved",
+        previousOutcome: "wrong_file",
+        note: "mine",
+        previousNote: "theirs",
+      };
+      expect((await patch(check.id, body)).status).toBe(200);
+      expect(await stored()).toMatchObject({
+        outcome: "unresolved",
+        note: "mine",
+        reviewed_by: memberId.viewer,
+      });
+    });
+
+    it("refuses a request that changes nothing", async () => {
+      const { check, stored, before } = await reviewedByAdmin();
+      for (const body of [
+        {},
+        { outcome: "wrong_file", previousOutcome: "wrong_file" },
+        { note: " theirs ", previousNote: "theirs" },
+      ]) {
+        expect((await patch(check.id, body)).status).toBe(400);
+      }
+      expect(await stored()).toEqual(before);
     });
 
     it("clears the outcome when the file is replaced by the right one", async () => {
       const sire = await dogWith(brotherDna);
       const pup = await dogWith(pupDna, { sire_id: sire });
       const [check] = await review();
-      await patch(check.id, { outcome: "wrong_file", note: "mixed up" });
+      await patch(check.id, record("wrong_file", "mixed up"));
       await upload(sire, sireDna);
       expect(await parents(pup)).toMatchObject([{ status: "consistent", outcome: null }]);
       expect((await storedChecks(pup))[0]).toMatchObject({
@@ -576,14 +649,14 @@ describe.skipIf(!hasDb)("parent checks", () => {
         reviewed_at: null,
       });
       // The reviewer's page still has the old result on it.
-      expect((await patch(check.id, { outcome: "wrong_pedigree" })).status).toBe(404);
+      expect((await patch(check.id, record("wrong_pedigree"))).status).toBe(404);
     });
 
     it("answers 404 for a check that is not current or not in this club", async () => {
       const { sire, pup } = await wrongSire();
       const [check] = await review();
       await relist(pup, { sire_id: sire });
-      const body = { outcome: "unresolved" };
+      const body = record("unresolved");
       for (const id of [check.id, randomUUID(), "not-a-uuid"]) {
         expect((await patch(id, body)).status).toBe(404);
         expect((await fitsRequest(id, "viewer")).status).toBe(404);
@@ -600,13 +673,15 @@ describe.skipIf(!hasDb)("parent checks", () => {
       await wrongSire();
       const [check] = await review();
       for (const body of [
-        { outcome: "guilty" },
-        {},
-        { outcome: "unresolved", note: "x".repeat(2001) },
+        record("guilty"),
+        record("unresolved", "x".repeat(2001)),
+        // A change must say what it was changed from.
+        { outcome: "unresolved" },
+        { note: "asked" },
       ]) {
         expect((await patch(check.id, body)).status).toBe(422);
       }
-      const longest = { outcome: "unresolved", note: ` ${"x".repeat(2000)} ` };
+      const longest = record("unresolved", ` ${"x".repeat(2000)} `);
       expect((await patch(check.id, longest)).status).toBe(200);
     });
 
@@ -749,7 +824,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
       const [check] = await review();
       const res = await whileDogLocked(
         pup,
-        () => patch(check.id, { outcome: "unresolved" }),
+        () => patch(check.id, record("unresolved")),
         async (tx) => {
           const [row] = await tx
             .delete(parentageChecks)
@@ -762,12 +837,29 @@ describe.skipIf(!hasDb)("parent checks", () => {
       expect((await storedChecks(pup))[0].outcome).toBe("unresolved");
     });
 
+    it("refuses a review another reviewer got in ahead of", async () => {
+      const { pup } = await wrongSire();
+      const [check] = await review();
+      const res = await whileDogLocked(
+        pup,
+        () => patch(check.id, record("unresolved")),
+        async (tx) => {
+          await tx
+            .update(parentageChecks)
+            .set({ outcome: "wrong_file" })
+            .where(eq(parentageChecks.id, check.id));
+        }
+      );
+      expect(res.status).toBe(409);
+      expect((await storedChecks(pup))[0].outcome).toBe("wrong_file");
+    });
+
     it("keeps one row per pair, and the review, when two runs overlap", async () => {
       const { pup } = await wrongSire();
       const dam = await newDog();
       await relist(pup, { dam_id: dam });
       const [check] = await review();
-      await patch(check.id, { outcome: "unresolved", note: "asked" });
+      await patch(check.id, record("unresolved", "asked"));
       broken.checks = true;
       await upload(dam, damDna);
       broken.checks = false;

@@ -17,7 +17,7 @@ import {
 } from "@breed-club/shared/genetics";
 import type { Database } from "../../db/client.js";
 import { dogGenotypes, dogs, geneticMarkerLists, parentageChecks } from "../../db/schema.js";
-import { notFound } from "../errors.js";
+import { ApiError, notFound } from "../errors.js";
 import { shuffle } from "./shuffle.js";
 import { FINGERPRINT_MARKERS, loadLocations } from "./store.js";
 
@@ -396,9 +396,11 @@ async function findCurrent(db: Database, clubId: string, checkId: string) {
   const [child] = row
     ? await loadChildren(db, and(eq(dogs.id, row.dogId), eq(dogs.club_id, clubId)))
     : [];
-  const parent = child?.parents.find((p) => currentCheck(child, p)?.id === checkId);
-  if (!parent) throw notFound("Parent check");
-  return { child, parent };
+  for (const parent of child?.parents ?? []) {
+    const check = currentCheck(child, parent);
+    if (check?.id === checkId) return { child, parent, check };
+  }
+  throw notFound("Parent check");
 }
 
 /**
@@ -466,17 +468,28 @@ export async function findFits(
   });
 }
 
-/** Records, changes or (with a null outcome) reopens the review of a current check. */
+/** A field a reviewer changed, and the value they changed it from. */
+export interface ReviewChanges {
+  outcome?: { from: Outcome | null; to: Outcome | null };
+  /** "" is no note. */
+  note?: { from: string; to: string };
+}
+
+/**
+ * Records, changes or (with a null outcome) reopens the review of a current check,
+ * unless someone else has changed one of those fields since the reviewer saw it.
+ * Returns the outcome now stored.
+ */
 export async function reviewParentCheck(
   db: Database,
   clubId: string,
   memberId: string,
   checkId: string,
-  review: { outcome: Outcome | null; note?: string }
-): Promise<void> {
-  await db.transaction(async (tx) => {
-    // Recomputing takes the dog's lock too, so the check cannot be rewritten
-    // between being found current and being updated.
+  { outcome, note }: ReviewChanges
+): Promise<string | null> {
+  return db.transaction(async (tx) => {
+    // Recomputing and other reviews take the dog's lock too, so the check cannot
+    // be rewritten between being read and being updated.
     const [row] = await tx
       .select({ dogId: parentageChecks.dog_id })
       .from(parentageChecks)
@@ -484,15 +497,24 @@ export async function reviewParentCheck(
     if (row) {
       await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, row.dogId)).for("update");
     }
-    await findCurrent(tx, clubId, checkId);
+    const { check } = await findCurrent(tx, clubId, checkId);
+    if (
+      (outcome && outcome.from !== check.outcome) ||
+      (note && note.from !== (check.note ?? ""))
+    ) {
+      throw new ApiError(409, "REVIEW_CHANGED", "Someone else has changed this check");
+    }
     await tx
       .update(parentageChecks)
       .set({
-        outcome: review.outcome,
-        ...(review.note === undefined ? {} : { note: review.note || null }),
-        reviewed_by: review.outcome ? memberId : null,
-        reviewed_at: review.outcome ? new Date() : null,
+        ...(outcome && {
+          outcome: outcome.to,
+          reviewed_by: outcome.to ? memberId : null,
+          reviewed_at: outcome.to ? new Date() : null,
+        }),
+        ...(note && { note: note.to || null }),
       })
       .where(eq(parentageChecks.id, checkId));
+    return outcome ? outcome.to : check.outcome;
   });
 }
