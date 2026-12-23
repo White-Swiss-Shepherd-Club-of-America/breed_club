@@ -190,6 +190,16 @@ describe("readDnaFile", () => {
     rejects(file(kept), "1.tped", "TOO_FEW_MARKERS");
   });
 
+  it.each([
+    ["inside a column", "38 cut 0 1"],
+    ["between columns", "38 cut 0 100 A"],
+    ["with a column mangled", "38 cut 0 100 A AA"],
+  ])("calls a download cut off %s incomplete", (_, last) => {
+    rejects(utf8(`${tped}${last}`), "1.tped", "TOO_FEW_MARKERS");
+    // With its line ending, the same row is a bad row.
+    rejects(utf8(`${tped}${last}\n`), "1.tped", "BAD_ROW");
+  });
+
   it("accepts a file without chromosomes 39 to 42", () => {
     const autosomes = lines.filter((line) => parseInt(line, 10) <= 38);
     expect(readDnaFile(file(autosomes), "1.tped").codes.length).toBe(autosomes.length);

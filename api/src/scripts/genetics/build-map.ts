@@ -35,6 +35,14 @@ const MIN_FOUNDERS = 30;
 const PRELIMINARY_BELOW = 50;
 /** Above this, left-out founders land far enough from home to distrust the map. */
 const MAX_MEDIAN_ERROR = 0.25;
+/** An axis that keeps less than this share of the founders' positions shows no real pattern. */
+const FLAT_BELOW = 0.2;
+/**
+ * A founder shown at less than this share of its distance from the center is named. With up to four
+ * lines, founders of well-represented ones keep 0.5 or more, and one alone in its line mostly 0.3 or
+ * less. Three axes cannot separate more lines than that, and then most founders may be named.
+ */
+const SHRUNK_BELOW = 0.4;
 
 interface BuildInput {
   /** The founders, with their genotypes on the core list. */
@@ -67,6 +75,14 @@ export function buildMap({
   let axes = fitAxes(codes, used);
   // Before any alignment: one number per axis only holds on the fit's own axes.
   const { founderScale, medianError } = leaveOneOut(codes, used, axes);
+  // Turning a map to match another changes no distance, so this holds for either.
+  const shrunk = founders
+    .filter((_, i) => {
+      const score = axes.scores[i];
+      const shown = Math.hypot(...score.map((v, k) => v * founderScale[k]));
+      return shown < SHRUNK_BELOW * Math.hypot(...score);
+    })
+    .map((d) => d.id);
   let founderMatrix = diagonal(founderScale);
 
   let unaligned = false;
@@ -109,7 +125,7 @@ export function buildMap({
     // Sorted, so that the order says nothing about the founders list.
     founderHashes: founders.map((d) => d.hash).sort(),
   });
-  return { file, medianError, unaligned };
+  return { file, medianError, unaligned, founderScale, shrunk };
 }
 
 export function buildMapFile(input: BuildInput): MapFile {
@@ -144,6 +160,7 @@ const dnaColumns = {
   id: dogs.id,
   clubId: dogs.club_id,
   name: dogs.registered_name,
+  status: dogs.status,
   packed: dogGenotypes.core_genotypes,
   genotypes: dogGenotypes.genotypes,
   hash: dogGenotypes.genotype_hash,
@@ -164,6 +181,10 @@ async function loadFounders(db: Database, clubId: string, ids: string[], coreLis
     ["Listed twice", ids.filter((id, i) => ids.indexOf(id) !== i)],
     ["Unknown dog", ids.filter((id) => !byId.has(id))],
     ["In another club", rows.filter((r) => r.clubId !== clubId).map((r) => r.id)],
+    [
+      "Not approved",
+      rows.filter((r) => r.clubId === clubId && r.status !== "approved").map((r) => r.id),
+    ],
     ["No DNA", rows.filter((r) => r.clubId === clubId && !r.packed).map((r) => r.id)],
     [
       "Not yet on the core markers",
@@ -269,7 +290,7 @@ export async function run(args: string[], context: CommandContext): Promise<void
   const rows = await loadFounders(db, clubId, ids, coreListId);
   if (originals) await checkOriginals(rows, resolve(cwd, originals), context);
 
-  const { file, medianError, unaligned } = buildMap({
+  const { file, medianError, unaligned, founderScale, shrunk } = buildMap({
     dogs: rows.map((r) => ({
       id: r.id,
       codes: unpack(r.packed, markers.names.length),
@@ -285,6 +306,20 @@ export async function run(args: string[], context: CommandContext): Promise<void
 
   if (unaligned) {
     log("Warning: too few markers match the previous map, so this one is not turned to match it.");
+  }
+  log(`Founder scale, axes 1 to 3: ${founderScale.map((v) => v.toFixed(2)).join(", ")}`);
+  founderScale.forEach((scale, k) => {
+    if (scale >= FLAT_BELOW) return;
+    log(
+      `Warning: axis ${k + 1} is flat. The founders show no steady pattern along it, ` +
+        "so the map shows little or no difference between dogs there."
+    );
+  });
+  for (const id of shrunk) {
+    log(
+      `Warning: founder ${id} is shown much nearer the center than its DNA puts it. ` +
+        "The map cannot show this dog fairly. More dogs of its line may help."
+    );
   }
   log(`Leave-one-out median error: ${medianError.toFixed(3)}`);
   if (medianError > MAX_MEDIAN_ERROR) {

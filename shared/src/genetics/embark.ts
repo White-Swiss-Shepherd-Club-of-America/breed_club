@@ -81,6 +81,7 @@ export function parseTped(bytes: Uint8Array, sampleNumber: string | null): Parse
     }
     lineStart = lineEnd + 1;
     if (columns === 0) continue;
+    const unended = lineEnd === text.length;
 
     const chromosome = columns === 6 ? digits(text, starts[0], ends[0]) : -1;
     const position = columns === 6 ? digits(text, starts[3], ends[3]) : -1;
@@ -102,6 +103,10 @@ export function parseTped(bytes: Uint8Array, sampleNumber: string | null): Parse
       first.length !== 1 ||
       second.length !== 1
     ) {
+      // A cut-off download stops in the middle of a line.
+      if (unended) {
+        throw new DnaFileError("TOO_FEW_MARKERS", "The .tped ends part way through a line.");
+      }
       throw new DnaFileError("BAD_ROW", `Line ${line} of the .tped is not a valid marker.`);
     }
 

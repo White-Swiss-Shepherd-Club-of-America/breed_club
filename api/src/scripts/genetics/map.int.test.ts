@@ -163,6 +163,23 @@ describe("building a map", () => {
     expect(file.founderCount).toBe(30);
   });
 
+  it("names founders the map pulls to the center, in no file", async () => {
+    const usual = await founderInput(40);
+    const input = { markers: list, label: "Test map", version: "1", allowSmall: true };
+    const plain = buildMap({ ...input, dogs: usual });
+    expect(plain.shrunk).toEqual([]);
+    expect(plain.founderScale[0]).toBeGreaterThan(0.5);
+    // Three families need two axes, so the third is flat.
+    expect(plain.founderScale[2]).toBeLessThan(0.2);
+
+    const apart = syntheticDog({ seed: 6000, markers: MARKERS, group: 9 });
+    const id = randomUUID();
+    const added = { id, codes: apart.codes, hash: await sha(pack(apart.codes)) };
+    const { file, shrunk } = buildMap({ ...input, dogs: [...usual, added] });
+    expect(shrunk).toEqual([id]);
+    expect(JSON.stringify(file)).not.toContain(id);
+  });
+
   it("turns a rebuilt map to lie along the previous one", async () => {
     const dogsIn = await founderInput(40);
     const input = {
@@ -635,7 +652,10 @@ describe.skipIf(!hasDb)("loading a map", () => {
     const before = await resultOf(ids[0]);
     const smaller = syntheticDog({ seed: 501, markers: 10_500 });
     const id = await newDog();
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
     await upload(id, smaller);
+    expect(warned).toHaveBeenCalledWith(expect.stringMatching(/load-map.*again/));
+    warned.mockRestore();
     expect(await resultOf(id)).toMatchObject({ x: null, map_id: null });
     // The others were rebuilt on the new core and stay where they were.
     const [genotype] = await db.select().from(dogGenotypes).where(eq(dogGenotypes.dog_id, ids[0]));
@@ -820,6 +840,29 @@ describe.skipIf(!hasDb)("loading a map", () => {
       );
       expect(file.founderCount).toBe(6);
       expect(log.join("\n")).toMatch(/median error/i);
+      expect(log.join("\n")).toMatch(/scale.*axes.*\d\.\d\d, \d\.\d\d, \d\.\d\d/i);
+    });
+
+    it("warns of a flat axis and names each founder it cannot show fairly", async () => {
+      const ids = await founders(30);
+      const apart = await newDog();
+      await storeDna(apart, syntheticDog({ seed: 6000, markers: MARKERS, group: 9 }));
+      await founding([...ids, apart]);
+      await building();
+      const said = log.join("\n");
+      expect(said).toMatch(/axis 3 is flat/);
+      expect(said).toContain(`founder ${apart}`);
+      expect(said).toMatch(/More dogs of its line may help/);
+      for (const id of ids) expect(said).not.toContain(id);
+      expect(await readFile(join(folder, "map.json"), "utf8")).not.toContain(apart);
+    });
+
+    it("stops on a founder that is not approved", async () => {
+      const ids = await founders(4);
+      const waiting = await newDog({ status: "pending" });
+      await storeDna(waiting, founderDna[4]);
+      await founding([...ids, waiting]);
+      await expect(building()).rejects.toThrow(new RegExp(`not approved: ${waiting}`, "i"));
     });
 
     it("stops on a founder it cannot use", async () => {
