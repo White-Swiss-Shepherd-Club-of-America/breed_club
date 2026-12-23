@@ -5,22 +5,40 @@
  * One copy is kept, everything that refers to the others is moved to it, and the
  * others are removed, all in one transaction. Without --apply it only reports.
  *
+ * Copies of a test type link can have different scores. The club's own are kept
+ * over the seed's defaults, and where that does not settle it, --apply refuses
+ * until each is chosen with --scores.
+ *
  * Back up the database (or make a database branch) before using --apply.
  *
- * Usage: DATABASE_URL=... npx tsx src/db/merge-duplicate-organizations.ts [--apply] [--keep <id>]...
+ * Usage: DATABASE_URL=... npx tsx src/db/merge-duplicate-organizations.ts [options]
  *
- *   --keep  Which copy to keep, where copies have different details.
+ *   --apply                         Make the changes.
+ *   --keep <id>                     Which copy to keep, where copies have different details.
+ *   --scores <test id>:<copy id>    Which copy's scores to keep for a test.
+ *   --default-thresholds            Give kept scores that have no thresholds the default ones.
  */
 
-import { parseArgs } from "node:util";
-import { sql, type SQL } from "drizzle-orm";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { sql, type ExtractTablesWithRelations, type SQL } from "drizzle-orm";
 import type { PgDatabase } from "drizzle-orm/pg-core";
 import { drizzle, type PostgresJsQueryResultHKT } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
+import { loadRatingInputs, rateInputs, recomputeHealthRating } from "../lib/rating.js";
+import { schemaObj, type Schema } from "./client.js";
+import { findDefaultTest, type LinkScores } from "./default-tests.js";
 import { isEntryPoint } from "./entry-point.js";
+import {
+  describeDifferingLinks,
+  linkName,
+  planLinks,
+  type CopyLink,
+  type DifferingLink,
+  type KeptLink,
+} from "./link-scores.js";
+import { healthTestTypeOrgs, type HealthRating } from "./schema.js";
 
-type Db = Pick<PgDatabase<PostgresJsQueryResultHKT, Record<string, unknown>>, "execute">;
-type TransactionalDb = Db & { transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> };
+type Db = PgDatabase<PostgresJsQueryResultHKT, Schema, ExtractTablesWithRelations<Schema>>;
 
 export interface MergeGroup {
   clubId: string;
@@ -38,9 +56,43 @@ export interface MergeReport {
   /** Rows that refer to a copy being removed, by table or table.column. */
   moved: Record<string, number>;
   /** Test type links before and after; copies of one link become one. */
-  links: { before: number; after: number; differing: string[] };
+  links: { before: number; after: number };
+  /** Links whose copies have different scores. */
+  differingLinks: DifferingLink[];
+  /** Links whose kept scores have no thresholds although the default has. */
+  withoutThresholds: string[];
+  /** Dogs whose rating the merge changes; null if it cannot be worked out yet. */
+  ratingChanges: RatingChange[] | null;
+  /** Tests of one club that look like the same one. They are not merged. */
+  similarTests: SimilarTest[][];
   /** Reasons the merge cannot be done as it stands. Nothing is changed if there are any. */
   problems: string[];
+}
+
+export interface RatingChange {
+  dogId: string;
+  name: string;
+  before: HealthRating;
+  after: HealthRating;
+}
+
+export interface SimilarTest {
+  id: string;
+  name: string;
+  shortName: string;
+  added: string;
+  isActive: boolean;
+  clearances: number;
+}
+
+export interface MergeOptions {
+  apply: boolean;
+  /** Copies to keep, where copies have different details. */
+  keep?: string[];
+  /** `<test id>:<copy id>`: for this test, keep the scores this copy has. */
+  scores?: string[];
+  /** Give kept scores that have no thresholds the default ones. */
+  defaultThresholds?: boolean;
 }
 
 /** Columns that are moved by a statement of their own. */
@@ -159,13 +211,118 @@ async function findCollisions(tx: Db): Promise<string[]> {
   return problems;
 }
 
-async function plan(tx: Db, keep: string[]) {
+const linkKey = (link: { health_test_type_id: string; organization_id: string }) =>
+  `${link.health_test_type_id}:${link.organization_id}`;
+
+/** The links of every duplicated organization, oldest copy first. */
+async function loadCopyLinks(tx: Db, groups: MergeGroup[]): Promise<CopyLink[]> {
+  const group = new Map(groups.flatMap((g) => [g.keepId, ...g.removeIds].map((id) => [id, g] as const)));
+  const rows = await tx.execute<
+    { copyId: string; added: string; clearances: number } & CopyLink["test"] & LinkScores
+  >(sql`
+    select t.id, t.name, t.short_name, t.description, t.category, t.sort_order,
+      l.result_schema, l.confidence, l.thresholds,
+      o.id as "copyId", to_char(o.created_at at time zone 'UTC', 'YYYY-MM-DD') as added,
+      (select count(*)::int from dog_health_clearances c
+        where c.health_test_type_id = l.health_test_type_id and c.organization_id = l.organization_id
+      ) as clearances
+    from health_test_type_orgs l
+    join health_test_types t on t.id = l.health_test_type_id
+    join organizations o on o.id = l.organization_id
+    order by t.sort_order, t.name, t.id, o.name, o.created_at, o.id`);
+  return rows.flatMap((r) => {
+    const g = group.get(r.copyId);
+    if (!g) return [];
+    const { result_schema, confidence, thresholds, copyId, added, clearances, ...test } = r;
+    const scores = { result_schema, confidence, thresholds };
+    return [{ test, organization: g.name, copyId, keepId: g.keepId, added, clearances, scores }];
+  });
+}
+
+/**
+ * Rates every dog that has a clearance whose scores change, as it is and as it
+ * will be. Other dogs' ratings cannot change.
+ */
+async function findRatingChanges(tx: Db, copyLinks: CopyLink[], kept: KeptLink[]): Promise<RatingChange[]> {
+  const pairs = await tx.execute<{ old_id: string; keep_id: string }>(sql`select * from org_merge`);
+  const keepers = new Map(pairs.map((p) => [p.old_id, p.keep_id]));
+  const keeperOf = (id: string) => keepers.get(id) ?? id;
+  const merged = new Set([...keepers.keys(), ...keepers.values()]);
+
+  const before = new Map(copyLinks.map((l) => [`${l.test.id}:${l.copyId}`, l.scores]));
+  const after = new Map(kept.map((l) => [`${l.testId}:${l.keepId}`, l.scores]));
+
+  const used = await tx.execute<{
+    dog_id: string;
+    name: string;
+    health_test_type_id: string;
+    organization_id: string;
+  }>(sql`
+    select distinct c.dog_id, d.registered_name as name, c.health_test_type_id, c.organization_id
+    from dog_health_clearances c join dogs d on d.id = c.dog_id
+    where c.status = 'approved' and not c.is_preliminary
+    order by name, c.dog_id`);
+  const affected = new Map<string, string>();
+  for (const row of used) {
+    if (!merged.has(row.organization_id)) continue;
+    const kept = after.get(linkKey({ ...row, organization_id: keeperOf(row.organization_id) }));
+    if (!isDeepStrictEqual(before.get(linkKey(row)), kept)) affected.set(row.dog_id, row.name);
+  }
+
+  const keptLinks = kept.map((l) => ({
+    health_test_type_id: l.testId,
+    organization_id: l.keepId,
+    ...l.scores,
+  }));
+  const compare = async ([dogId, name]: [string, string]): Promise<RatingChange[]> => {
+    const inputs = await loadRatingInputs(tx, dogId);
+    if (!inputs) return [];
+    const ratings = {
+      before: rateInputs(inputs),
+      after: rateInputs({
+        ...inputs,
+        clearances: inputs.clearances.map((c) => ({ ...c, organization_id: keeperOf(c.organization_id) })),
+        links: [...inputs.links.filter((l) => !merged.has(l.organization_id)), ...keptLinks],
+      }),
+    };
+    const same = isDeepStrictEqual(ratings.before, { ...ratings.after, computed_at: ratings.before.computed_at });
+    return same ? [] : [{ dogId, name, ...ratings }];
+  };
+  // Sent together over the one connection, as writes are locked out meanwhile.
+  return (await Promise.all([...affected].map(compare))).flat();
+}
+
+/** Tests that started as the same default, or have the same name: one was probably renamed. */
+async function findSimilarTests(tx: Db): Promise<SimilarTest[][]> {
+  const rows = await tx.execute<
+    CopyLink["test"] & { club_id: string; is_active: boolean; added: string; clearances: number }
+  >(sql`
+    select t.*, to_char(t.created_at at time zone 'UTC', 'YYYY-MM-DD') as added,
+      (select count(*)::int from dog_health_clearances c where c.health_test_type_id = t.id) as clearances
+    from health_test_types t order by t.club_id, t.sort_order, t.created_at, t.id`);
+  const alike = new Map<string, SimilarTest[]>();
+  for (const t of rows) {
+    const key = `${t.club_id} ${findDefaultTest(t)?.name ?? t.name}`.toLowerCase();
+    const test = {
+      id: t.id,
+      name: t.name,
+      shortName: t.short_name,
+      added: t.added,
+      isActive: t.is_active,
+      clearances: t.clearances,
+    };
+    alike.set(key, [...(alike.get(key) ?? []), test]);
+  }
+  return [...alike.values()].filter((tests) => tests.length > 1);
+}
+
+async function plan(tx: Db, { keep = [], scores = [], defaultThresholds = false }: MergeOptions) {
   const { groups, problems } = await planGroups(tx, keep);
 
-  await tx.execute(sql`drop table if exists pg_temp.org_merge`);
   await tx.execute(
-    sql`create temp table org_merge (old_id uuid primary key, keep_id uuid not null) on commit drop`
+    sql`create temp table if not exists org_merge (old_id uuid primary key, keep_id uuid not null) on commit drop`
   );
+  await tx.execute(sql`delete from org_merge`);
   const pairs = groups.flatMap((g) => g.removeIds.map((id) => sql`(${id}::uuid, ${g.keepId}::uuid)`));
   if (pairs.length > 0) await tx.execute(sql`insert into org_merge values ${sql.join(pairs, sql`, `)}`);
 
@@ -204,52 +361,40 @@ async function plan(tx: Db, keep: string[]) {
     embedded.push(column);
   }
 
-  const [links] = await tx.execute<{ before: number; after: number }>(sql`
-    select count(*)::int as before,
-      count(distinct (l.health_test_type_id, coalesce(m.keep_id, l.organization_id)))::int as after
-    from health_test_type_orgs l left join org_merge m on m.old_id = l.organization_id`);
-  const differing = await tx.execute<{ link: string }>(sql`
-    select t.short_name || ' / ' || o.name as link
-    from health_test_type_orgs l
-    left join org_merge m on m.old_id = l.organization_id
-    join health_test_types t on t.id = l.health_test_type_id
-    join organizations o on o.id = coalesce(m.keep_id, l.organization_id)
-    group by t.id, o.id
-    having count(distinct (l.result_schema, l.confidence, l.thresholds)) > 1
-    order by 1`);
+  const copyLinks = await loadCopyLinks(tx, groups);
+  const links = planLinks(copyLinks, scores, defaultThresholds);
+  for (const link of links.differing) {
+    if (link.keep !== null) continue;
+    problems.push(`${link.test}, graded by ${link.organization}: choose which scores to keep (see above)`);
+  }
+
+  const linksBefore = await countRows(tx, sql`health_test_type_orgs`);
+  const linkCount = new Set(copyLinks.map((l) => `${l.test.id}:${l.keepId}`)).size;
 
   const report: MergeReport = {
     applied: false,
     total: await countRows(tx, sql`organizations`),
     groups,
     moved,
-    links: { ...links, differing: differing.map((d) => d.link) },
+    links: { before: linksBefore, after: linksBefore - copyLinks.length + linkCount },
+    differingLinks: links.differing,
+    withoutThresholds: links.withoutThresholds,
+    ratingChanges: problems.length === 0 ? await findRatingChanges(tx, copyLinks, links.kept) : null,
+    similarTests: await findSimilarTests(tx),
     problems,
   };
-  return { report, embedded };
+  return { report, embedded, kept: links.kept };
 }
 
-async function merge(tx: Db, embedded: Column[]) {
-  // The newest copy's settings win: each deploy linked the copies it had just added.
+async function merge(tx: Db, embedded: Column[], kept: KeptLink[]) {
   await tx.execute(sql`
-    insert into health_test_type_orgs as kept
-      (health_test_type_id, organization_id, result_schema, confidence, thresholds)
-    select distinct on (l.health_test_type_id, k.keep_id)
-      l.health_test_type_id, k.keep_id, l.result_schema, l.confidence, l.thresholds
-    from health_test_type_orgs l
-    join (
-      select old_id as id, keep_id from org_merge
-      union select keep_id, keep_id from org_merge
-    ) k on k.id = l.organization_id
-    join organizations o on o.id = l.organization_id
-    order by l.health_test_type_id, k.keep_id, o.created_at desc, o.id
-    on conflict (health_test_type_id, organization_id) do update set
-      result_schema = excluded.result_schema,
-      confidence = excluded.confidence,
-      thresholds = excluded.thresholds`);
-  await tx.execute(
-    sql`delete from health_test_type_orgs where organization_id in (select old_id from org_merge)`
-  );
+    delete from health_test_type_orgs
+    where organization_id in (select old_id from org_merge union select keep_id from org_merge)`);
+  if (kept.length > 0) {
+    await tx.insert(healthTestTypeOrgs).values(
+      kept.map((l) => ({ health_test_type_id: l.testId, organization_id: l.keepId, ...l.scores }))
+    );
+  }
 
   for (const table of ["dog_registrations", "dog_health_clearances"]) {
     await tx.execute(sql`
@@ -296,51 +441,89 @@ const recordCounts = async (tx: Db) =>
   ]);
 
 export async function mergeDuplicateOrganizations(
-  db: TransactionalDb,
-  { apply, keep = [] }: { apply: boolean; keep?: string[] }
+  db: Db,
+  options: MergeOptions
 ): Promise<MergeReport> {
+  const { apply } = options;
   return db.transaction(async (tx) => {
     if (apply) await lockTables(tx);
-    const { report, embedded } = await plan(tx, keep);
+    const { report, embedded, kept } = await plan(tx, options);
     if (!apply || report.problems.length > 0 || report.groups.length === 0) return report;
 
     const recordsBefore = await recordCounts(tx);
-    await merge(tx, embedded);
+    await merge(tx, embedded, kept);
 
     const linksAfter = await countRows(tx, sql`health_test_type_orgs`);
     if ((await recordCounts(tx)) !== recordsBefore || linksAfter !== report.links.after) {
       throw new Error("The number of records or links is not what was expected. Nothing was changed.");
     }
+    await Promise.all((report.ratingChanges ?? []).map(({ dogId }) => recomputeHealthRating(tx, dogId)));
     return { ...report, applied: true };
   });
 }
 
-function describeReport(report: MergeReport): string {
-  if (report.groups.length === 0) return `Organizations: ${report.total}\nNothing to merge.`;
+const describeRating = (r: HealthRating) => `${r.color} ${r.score}${r.auto_dq ? " (auto DQ)" : ""}`;
+
+export function describeReport(report: MergeReport): string {
+  const lines: string[] = [];
+  const section = (title: string, items: string[]) => {
+    if (items.length > 0) lines.push("", title, ...items.map((item) => (item ? `  ${item}` : "")));
+  };
+
   const removed = report.groups.reduce((n, g) => n + g.removeIds.length, 0);
-  const lines = [
-    `Organizations: ${report.total}, of which ${removed} are extra copies of ${report.groups.length}`,
-    ...report.groups.map((g) => `  ${g.name}: keep ${g.keepId}, remove ${g.removeIds.length}`),
+  lines.push(`Organizations: ${report.total}, of which ${removed} are extra copies of ${report.groups.length}`);
+  lines.push(...report.groups.map((g) => `  ${g.name}: keep ${g.keepId}, remove ${g.removeIds.length}`));
+  section(
     "Rows moved to the kept copy:",
-    ...Object.entries(report.moved).map(([where, n]) => `  ${where}: ${n}`),
-    `Test type links: ${report.links.before} become ${report.links.after}`,
-  ];
-  if (report.links.differing.length > 0) {
-    lines.push(
-      "Links whose copies have different scoring settings (the newest copy's are kept):",
-      ...report.links.differing.map((link) => `  ${link}`)
-    );
+    Object.entries(report.moved).map(([where, n]) => `${where}: ${n}`)
+  );
+  lines.push("", `Test type links: ${report.links.before} become ${report.links.after}`);
+
+  section(
+    "Tests that look like the same one. They are NOT merged; this is only for your information:",
+    report.similarTests.flatMap((tests) =>
+      tests.map(
+        (t, i) =>
+          `${i === 0 ? "-" : " "} ${linkName({ name: t.name, short_name: t.shortName })}, added ${t.added}${
+            t.isActive ? "" : ", inactive"
+          }: ${t.clearances} clearances`
+      )
+    )
+  );
+  for (const { title, lines } of describeDifferingLinks(report.differingLinks)) section(title, lines);
+  section(
+    "Kept scores that have no thresholds. The test editor used to erase them on every save.\n" +
+      "Without --default-thresholds they stay without, and give no auto DQ or poor rating:",
+    report.withoutThresholds
+  );
+
+  if (report.groups.length > 0) {
+    const changes = report.ratingChanges;
+    if (changes === null) lines.push("", "Dogs' ratings: compared once the problems below are resolved.");
+    else if (changes.length === 0) lines.push("", "Dogs' ratings: none change.");
+    else {
+      section(
+        `Dogs' ratings: ${changes.length} change:`,
+        changes.map((c) => `${c.name} (${c.dogId}): ${describeRating(c.before)} -> ${describeRating(c.after)}`)
+      );
+    }
   }
-  if (report.problems.length > 0) {
-    lines.push("Cannot merge until these are resolved:", ...report.problems.map((p) => `  - ${p}`));
-  }
-  lines.push(report.applied ? "Merged." : "Nothing was changed.");
+
+  section("Cannot merge until these are resolved:", report.problems.map((p) => `- ${p}`));
+  lines.push("");
+  if (report.applied) lines.push("Merged.");
+  else lines.push(report.groups.length === 0 ? "Nothing to merge." : "Nothing was changed.");
   return lines.join("\n");
 }
 
 async function main() {
   const { values } = parseArgs({
-    options: { apply: { type: "boolean", default: false }, keep: { type: "string", multiple: true } },
+    options: {
+      apply: { type: "boolean", default: false },
+      keep: { type: "string", multiple: true },
+      scores: { type: "string", multiple: true },
+      "default-thresholds": { type: "boolean" },
+    },
   });
   const { DATABASE_URL } = process.env;
   if (!DATABASE_URL) throw new Error("DATABASE_URL is required");
@@ -348,9 +531,12 @@ async function main() {
   const { host, pathname } = new URL(DATABASE_URL);
   console.log(`Database: ${host}${pathname}${values.apply ? "" : " (dry run)"}`);
 
-  const client = postgres(DATABASE_URL, { max: 1, onnotice: () => {} });
+  const client = postgres(DATABASE_URL, { max: 1 });
   try {
-    const report = await mergeDuplicateOrganizations(drizzle(client), values);
+    const report = await mergeDuplicateOrganizations(drizzle(client, { schema: schemaObj }), {
+      ...values,
+      defaultThresholds: values["default-thresholds"],
+    });
     console.log(describeReport(report));
     if (report.problems.length > 0) process.exitCode = 1;
   } finally {

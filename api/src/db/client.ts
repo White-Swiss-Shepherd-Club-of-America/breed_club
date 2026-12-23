@@ -5,8 +5,8 @@ import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import * as schema from "./schema.js";
 import * as relations from "./relations.js";
 
-const schemaObj = { ...schema, ...relations };
-type Schema = typeof schemaObj;
+export const schemaObj = { ...schema, ...relations };
+export type Schema = typeof schemaObj;
 
 /**
  * Driver-agnostic database handle.

@@ -34,6 +34,7 @@ export function createTestDb(connectionString: string): TestDb {
     max: 1,
     idle_timeout: 5,
     connect_timeout: 5,
+    onnotice: () => {}, // migrations are noisy
   });
   return drizzle(client, { schema: schemaObj });
 }

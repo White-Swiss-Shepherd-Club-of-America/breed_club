@@ -118,6 +118,76 @@ describe.skipIf(!hasDb)("seedClub", () => {
     });
   });
 
+  describe("after the club changed a test", () => {
+    const seeded = async (tx: TestTx) => {
+      const { clubAId } = await withClub(tx);
+      const slug = await slugOf(tx, clubAId);
+      await seedClub(tx, slug);
+      const [hips] = await tx
+        .select()
+        .from(healthTestTypes)
+        .where(and(eq(healthTestTypes.club_id, clubAId), eq(healthTestTypes.short_name, "Hips")));
+      const [ofa] = await tx
+        .select()
+        .from(organizations)
+        .where(and(eq(organizations.club_id, clubAId), eq(organizations.name, "OFA")));
+      const link = and(
+        eq(healthTestTypeOrgs.health_test_type_id, hips.id),
+        eq(healthTestTypeOrgs.organization_id, ofa.id)
+      );
+      return { clubAId, slug, hips, link };
+    };
+
+    const expectSeedChangesNothing = async (tx: TestTx, clubId: string, slug: string) => {
+      const before = await seededRows(tx, clubId);
+      await seedClub(tx, slug);
+      await seedClub(tx, slug);
+      expect(await seededRows(tx, clubId)).toEqual(before);
+    };
+
+    it.each([
+      ["scores", { result_schema: { type: "enum" as const, options: ["Good"], score_config: { score_map: { Good: 42 } } } }],
+      ["confidence", { confidence: 1 }],
+      ["thresholds", { thresholds: { auto_dq: 1, poor: 2, fair: 3, good: 4 } }],
+      ["cleared settings", { result_schema: null, confidence: null, thresholds: null }],
+    ])("keeps its %s", async (_, edit) => {
+      await withRollback(async (tx) => {
+        const { clubAId, slug, link } = await seeded(tx);
+        await tx.update(healthTestTypeOrgs).set(edit).where(link);
+        await expectSeedChangesNothing(tx, clubAId, slug);
+      });
+    });
+
+    it("gives a missing link the default scores", async () => {
+      await withRollback(async (tx) => {
+        const { slug, link } = await seeded(tx);
+        await tx.delete(healthTestTypeOrgs).where(link);
+
+        await seedClub(tx, slug);
+
+        const [restored] = await tx.select().from(healthTestTypeOrgs).where(link);
+        expect(restored).toMatchObject({
+          confidence: 4,
+          thresholds: { auto_dq: 15, poor: 30, fair: 50, good: 70 },
+        });
+      });
+    });
+
+    it.each([
+      ["short name", { short_name: "HD" }],
+      ["both names", { name: "Hip Grading", short_name: "HD" }],
+      ["names and description", { name: "Hip Grading", short_name: "HD", description: "Ours" }],
+    ])("does not add a test again when its %s changed", async (_, edit) => {
+      await withRollback(async (tx) => {
+        const { clubAId, slug, hips, link } = await seeded(tx);
+        await tx.update(healthTestTypes).set(edit).where(eq(healthTestTypes.id, hips.id));
+        // A renamed test is the club's own, so its links are left alone too.
+        await tx.delete(healthTestTypeOrgs).where(link);
+        await expectSeedChangesNothing(tx, clubAId, slug);
+      });
+    });
+  });
+
   it("seeds each club separately", async () => {
     await withRollback(async (tx) => {
       const { clubAId, clubBId } = await withClub(tx);

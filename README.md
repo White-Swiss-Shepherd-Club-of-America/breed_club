@@ -334,14 +334,33 @@ organization each time it ran. Organization names are now unique within a club, 
    DATABASE_URL=... npm run --workspace=@breed-club/api db:merge-organizations
    ```
 
-3. If it lists problems, resolve them first. Where copies of an organization have
-   different details, choose the one to keep by adding `--keep <id>`. Where two
-   records would become the same one, correct or remove one of them in the app.
-4. Run it again with `-- --apply`. Registrations, clearances, test type links,
-   unfinished payments and audit entries move to the copy that is kept, and the
-   other copies are removed, all in one transaction. Writes to the database wait
-   while it runs.
+3. Read the report and add an option for each decision it asks for:
+   - **Scores.** Copies of an organization can score the same test differently. The
+     club's own scores are kept over the seed's defaults. Where more than one version
+     could be the club's, choose one with `--scores <test id>:<copy id>`; the report
+     prints the option for each version. It also replaces a version the script proposed.
+   - **Thresholds.** The test editor used to erase a test's rating thresholds on every
+     save. `--default-thresholds` gives the listed links the default ones. Without it
+     they stay empty and can be set in the editor.
+   - **Details.** Where copies differ in type, country and so on, choose the one to
+     keep with `--keep <id>`.
+   - **Records.** Where two records would become the same one, correct or remove one of
+     them in the app.
+
+   The report also lists each dog whose rating would change, and tests that look like
+   the same one. Those tests are not merged.
+4. Run it again with the same options and `--apply` (`-- --apply` through npm). It
+   refuses while a decision is open. Registrations, clearances, test type links,
+   unfinished payments and audit entries move to the copy that is kept, and the other
+   copies are removed, all in one transaction. Writes to the database wait while it runs.
 5. Migrate and seed as usual.
+
+### What the seed changes in an existing club
+
+The seed only adds what is missing. It keeps organizations, tests and scores as the
+club has them, and does not add a test again that the club renamed. So when a release
+improves the default scores, existing clubs do not get them: enter them in the test
+editor if you want them.
 
 ## Deployment
 

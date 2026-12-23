@@ -58,8 +58,8 @@ async function duplicatedClubs(tx: TestTx) {
     )
     .returning();
   await tx.insert(healthTestTypeOrgs).values([
-    { health_test_type_id: hips.id, organization_id: lab[0], confidence: 1 },
-    { health_test_type_id: hips.id, organization_id: lab[1], confidence: 2 },
+    { health_test_type_id: hips.id, organization_id: lab[0], confidence: 9 },
+    { health_test_type_id: hips.id, organization_id: lab[1], confidence: 9 },
     { health_test_type_id: hips.id, organization_id: lab[2], confidence: 9 },
     // Only a copy that will be removed carries this link.
     { health_test_type_id: eyes.id, organization_id: lab[1], confidence: 5 },
@@ -163,7 +163,7 @@ describe.skipIf(!hasDb)("mergeDuplicateOrganizations", () => {
         "payments.metadata": 1,
         "dog_audit_logs.changes": 1,
       });
-      expect(report.links).toEqual({ before: 4, after: 2, differing: ["Hips / Lab One"] });
+      expect(report.links).toEqual({ before: 4, after: 2 });
     });
   });
 
@@ -202,7 +202,7 @@ describe.skipIf(!hasDb)("mergeDuplicateOrganizations", () => {
     });
   });
 
-  it("keeps every test type link, with the newest copy's settings", async () => {
+  it("keeps every test type link", async () => {
     await rolledBack(async (tx) => {
       const { lab, hips, eyes } = await duplicatedClubs(tx);
 
