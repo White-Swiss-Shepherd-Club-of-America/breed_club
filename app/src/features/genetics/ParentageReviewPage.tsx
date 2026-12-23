@@ -4,7 +4,13 @@
  */
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { CONSISTENT_BELOW, flaggedByTrio, MISMATCH_ABOVE } from "@breed-club/shared/genetics";
+import {
+  CONSISTENT_BELOW,
+  flaggedByTrio,
+  MISMATCH_ABOVE,
+  REVIEW_NOTE_MAX,
+  TRIO_LIMIT_PCT,
+} from "@breed-club/shared/genetics";
 import { ApiRequestError } from "@/lib/api";
 import { BUTTON } from "./mapStyle";
 import {
@@ -15,11 +21,6 @@ import {
   type ParentCheck,
   type ReviewOutcome,
 } from "./useGenetics";
-
-/** The limit for both parents together, as in api/src/lib/genetics/parentage.ts. */
-const TRIO_LIMIT_PCT = 0.3;
-/** As long as the API accepts. */
-const NOTE_MAX = 2000;
 
 const OUTCOMES: Record<ReviewOutcome, string> = {
   wrong_file: "A file was mixed up",
@@ -89,8 +90,9 @@ function rebased(draft: Draft, check: ParentCheck): Draft {
   if (draft.outcome && draft.outcome.to !== now.outcome) {
     next.outcome = { from: now.outcome, to: draft.outcome.to };
   }
-  if (draft.note && draft.note.to.trim() !== now.note) {
-    next.note = { from: now.note, to: draft.note.to };
+  // One that only added spaces was no change, and must not replace another's note.
+  if (changed(draft.note) && draft.note!.to.trim() !== now.note) {
+    next.note = { from: now.note, to: draft.note!.to };
   }
   return next;
 }
@@ -276,7 +278,7 @@ function Guide() {
     <div className="rounded-xl border border-gray-200 bg-white p-4 space-y-2 text-sm text-gray-700">
       <h2 className="font-semibold text-gray-900">How to read the figures</h2>
       <p>
-        <span className="font-medium">Markers that rule out parent and pup:</span> the share of DNA
+        <span className="font-medium">Markers with no letter in common:</span> the share of DNA
         markers where the dog and the listed parent have no letter in common. Below{" "}
         {CONSISTENT_BELOW}% fits, {CONSISTENT_BELOW}% to {MISMATCH_ABOVE}% is unclear, above{" "}
         {MISMATCH_ABOVE}% is a mismatch.
@@ -380,7 +382,7 @@ function CheckRow({
       <div className="text-sm text-gray-700">
         <dl>
           <div>
-            <dt className="inline">Markers that rule out parent and pup: </dt>
+            <dt className="inline">Markers with no letter in common: </dt>
             <dd className="inline font-semibold text-gray-900">{percent(check.oppositePct)}</dd>
           </div>
           {check.trioPct !== null && (
@@ -441,7 +443,7 @@ function CheckRow({
         <textarea
           id={`${id}-note`}
           rows={2}
-          maxLength={NOTE_MAX}
+          maxLength={REVIEW_NOTE_MAX}
           value={note}
           onChange={(event) => onDraft("note", event.target.value)}
           className={FIELD}

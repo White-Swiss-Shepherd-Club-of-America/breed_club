@@ -23,8 +23,12 @@ export function sharedPairsWording(percentile: number): string {
   return `higher than for ${whole}% of pairs of ${founders}`;
 }
 
-/** Why a chosen file cannot be used, including the two reasons only the browser finds. */
-export type DnaFileProblem = DnaFileError["code"] | "FILE_TOO_LARGE" | "UNREADABLE";
+/** Why a chosen file cannot be used, including the reasons only the browser finds. */
+export type DnaFileProblem =
+  | DnaFileError["code"]
+  | "FILE_TOO_LARGE"
+  | "TOO_MANY_MARKERS"
+  | "UNREADABLE";
 
 const NOT_RAW_DATA =
   'This doesn\'t look like an Embark raw data file. Download "Raw Data" from the dog\'s Embark page and choose the zip or the .tped file.';
@@ -37,6 +41,8 @@ const PROBLEMS: Record<DnaFileProblem, string> = {
   MULTIPLE_TPED: "This zip has more than one dog's file. Upload one dog at a time.",
   TOO_FEW_MARKERS: "This file looks incomplete. Download it again from Embark.",
   FILE_TOO_LARGE: "This file is larger than 10 MB. Choose the zip you downloaded from Embark.",
+  TOO_MANY_MARKERS:
+    "This file has more than 300,000 markers, which is more than can be uploaded. Contact the club.",
   UNREADABLE: "We couldn't read this file. Try downloading it again from Embark.",
 };
 

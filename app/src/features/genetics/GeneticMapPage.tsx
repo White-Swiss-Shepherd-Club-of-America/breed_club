@@ -4,7 +4,6 @@
  */
 import { useId, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { PERMISSIONS } from "@breed-club/shared";
 import {
   collectedSentence,
   countPoints,
@@ -16,11 +15,10 @@ import {
   waitingSentence,
   type NamedDog,
 } from "@breed-club/shared/genetics";
-import { useCurrentMember } from "@/hooks/useCurrentMember";
-import { useTiers } from "@/hooks/useTiers";
 import { FlatMap } from "./FlatMap";
 import { MapScene } from "./MapScene";
 import { BUTTON, MARKS } from "./mapStyle";
+import { useSeesAllDogs } from "./useSeesAllDogs";
 import {
   errorText,
   useCompareDogs,
@@ -82,8 +80,7 @@ export function GeneticMapPage() {
 
 function MapContents({ data }: { data: GeneticMap }) {
   const { map, points, collected, target } = data;
-  const { member } = useCurrentMember();
-  const { isAdmin, hasMinLevel } = useTiers();
+  const seesAllDogs = useSeesAllDogs();
   const [flat, setFlat] = useState(false);
   const [no3d, setNo3d] = useState(false);
   /** Under the mouse, or last tapped. */
@@ -102,10 +99,6 @@ function MapContents({ data }: { data: GeneticMap }) {
     );
   }
 
-  const seesAllDogs =
-    isAdmin(member) ||
-    (!!member?.can_view_genetics &&
-      hasMinLevel(member, PERMISSIONS["genetics:view_all"].minLevel));
   const dogs = namedDogs(points);
   const chosen = dogs.find((dog) => dog.id === chosenId);
   // A hovered dog that a refetch has taken off the map counts no longer.
@@ -170,10 +163,16 @@ function MapContents({ data }: { data: GeneticMap }) {
           </div>
         </div>
         <p className="text-sm text-gray-600">
-          Nearby dots are not always closely related. Use Compare to check.
+          Nearby dots are not always closely related.
+          {dogs.length >= 2 && " Use Compare to check."}
         </p>
         <p className="text-sm text-gray-600">
-          Distances are approximate: three axes show only part of the differences.
+          Distances are approximate: three axes show only part of the differences. Dogs added after
+          the map was built can look farther from the center than they are.
+        </p>
+        <p className="text-sm text-gray-600">
+          A dog from a line with few or no founding dogs can appear near the middle even though it is
+          quite different.
         </p>
         {waiting && <p className="text-sm text-gray-600">{waiting}</p>}
       </div>
@@ -256,7 +255,7 @@ function FindDog({
           </li>
         ))}
       </ul>
-      {found.length === 0 && <p className="text-sm text-gray-600">No dog by that name.</p>}
+      {found.length === 0 && <p className="text-sm text-gray-600">No dog on the map by that name.</p>}
     </div>
   );
 }
@@ -355,16 +354,19 @@ function Comparison({ a, b }: { a: string; b: string }) {
       )}
       {data && (!data.comparable || data.sharedPct === null) && (
         <p className="text-sm text-gray-600">
-          These two can't be compared until the club next updates the map.
+          These two can't be compared yet. Try again later.
         </p>
       )}
       {data?.comparable && data.sharedPct !== null && (
         <>
           <p className="text-sm text-gray-700">
-            Shared DNA{" "}
+            Matching DNA letters{" "}
             <span className="text-2xl font-semibold text-gray-900">
               {Math.round(data.sharedPct)}%
             </span>
+          </p>
+          <p className="text-sm text-gray-600">
+            Even unrelated dogs of one breed match at most letters.
           </p>
           {data.percentile !== null && (
             <p className="text-sm text-gray-700">

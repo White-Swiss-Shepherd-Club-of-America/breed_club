@@ -5,6 +5,7 @@ import {
   CONSENT_TEXT,
   CONSENT_VERSION,
   dnaFileErrorMessage,
+  MAX_MARKERS,
   RESEARCH_CONSENT_TEXT,
   type DnaFileProblem,
 } from "@breed-club/shared/genetics";
@@ -87,9 +88,12 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
     reader.onerror = unreadable;
     reader.onmessage = ({ data }: MessageEvent<DnaReadResult>) => {
       stopWorker();
-      setChoice(
-        data.ok ? { state: "ready", file, dna: data } : { state: "problem", code: data.code }
-      );
+      if (!data.ok) return setChoice({ state: "problem", code: data.code });
+      // The server refuses it, so it is not sent.
+      if (data.markerCount > MAX_MARKERS) {
+        return setChoice({ state: "problem", code: "TOO_MANY_MARKERS" });
+      }
+      setChoice({ state: "ready", file, dna: data });
     };
     const request: DnaReadRequest = { bytes, filename: file.name };
     reader.postMessage(request, [bytes]);
@@ -160,7 +164,7 @@ export function DnaUploadForm({ dogId, dogName, researchConsent, onUploaded }: P
               <>
                 Sample number <strong className="font-semibold">{choice.dna.sampleNumber}</strong> ·{" "}
                 {choice.dna.markerCount.toLocaleString()} markers. Embark files do not name the dog.
-                Check that this number matches {name} in your Embark account.
+                Check that this number matches the one in {name}'s Embark results.
               </>
             ) : (
               <>
