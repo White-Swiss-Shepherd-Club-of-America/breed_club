@@ -11,6 +11,7 @@ import { alias } from "drizzle-orm/pg-core";
 import {
   compareDogs,
   parentVerdict,
+  TRIO_LIMIT_PCT,
   trioMismatchPct,
   unpack,
   type ParentVerdict,
@@ -31,8 +32,6 @@ export interface ParentStatus {
   outcome: string | null;
 }
 
-/** Above this, the two listed parents cannot both be right. */
-const TRIO_LIMIT_PCT = 0.3;
 const MAX_FIT_CANDIDATES = 10;
 /** A candidate may show this many of the 512 fingerprint markers opposite to the pup's. */
 const MAX_FINGERPRINT_OPPOSITE = 3;
@@ -219,7 +218,7 @@ async function checkChild(db: Database, child: Child, cache: GenotypeCache): Pro
     const comparison = compareDogs(dog.codes, pair.codes, chrom);
     return { pair, comparison, verdict: parentVerdict(comparison) };
   });
-  // Each fits alone, but the two cannot both be right.
+  // Each fits alone, but the two cannot both be right, or a file is mixed up.
   if (trio !== null && trio > TRIO_LIMIT_PCT && results.every((r) => r.verdict === "consistent")) {
     for (const result of results) result.verdict = "unclear";
   }
@@ -294,19 +293,21 @@ async function checkChild(db: Database, child: Child, cache: GenotypeCache): Pro
 /**
  * Computes missing checks for up to `limit` dogs, both parents of a dog together.
  * With `dogId`, covers that dog (first) and the dogs listing it as a parent.
+ * With `approvedOnly`, leaves out dogs the club has not approved.
  * Returns how many dogs were checked.
  */
 export async function runNeededParentChecks(
   db: Database,
   clubId: string,
-  opts: { dogId?: string; limit: number; genotypes?: GenotypeCache }
+  opts: { dogId?: string; limit: number; approvedOnly?: boolean; genotypes?: GenotypeCache }
 ): Promise<number> {
-  const { dogId, limit, genotypes = new GenotypeCache() } = opts;
+  const { dogId, limit, approvedOnly, genotypes = new GenotypeCache() } = opts;
   const children = await loadChildren(
     db,
     and(
       eq(dogs.club_id, clubId),
-      dogId ? or(eq(dogs.id, dogId), eq(dogs.sire_id, dogId), eq(dogs.dam_id, dogId)) : undefined
+      dogId ? or(eq(dogs.id, dogId), eq(dogs.sire_id, dogId), eq(dogs.dam_id, dogId)) : undefined,
+      approvedOnly ? eq(dogs.status, "approved") : undefined
     )
   );
   // In random order, so that dogs whose check always fails cannot use up every run.

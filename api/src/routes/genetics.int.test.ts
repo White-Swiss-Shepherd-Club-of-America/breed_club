@@ -578,6 +578,68 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       await expectNothingStored(dogId);
     });
 
+    /** A well-formed list of `count` markers in order on chromosomes 1 to 38. */
+    function longList(count: number): Parts {
+      const each = Math.ceil(count / 38);
+      const chrom = Uint8Array.from({ length: count }, (_, i) => 1 + Math.floor(i / each));
+      const pos = Uint32Array.from({ length: count }, (_, i) => i + 1);
+      const names = Array.from({ length: count }, (_, i) => `m${i}`);
+      const chromPos = encodeChromPos({ chrom, pos, names });
+      return { chromPos, names: names.join("\n"), codes: new Uint8Array(count).fill(1) };
+    }
+
+    it("refuses more than 300,000 markers", async () => {
+      const dogId = await newDog();
+      const res = await uploadParts(dogId, longList(300_001));
+      expect(res.status).toBe(400);
+      await expectNothingStored(dogId);
+    });
+
+    const MB = 1024 * 1024;
+    const refusedAsTooLarge = async (res: Response) => {
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: { message: string } }).error.message).toBe(
+        "Upload too large"
+      );
+    };
+
+    it.each<[string, Record<string, string>]>([
+      ["no", {}],
+      ["a false", { "Content-Length": "100" }],
+    ])("refuses a request over 16 MB that has %s Content-Length", async (_, headers) => {
+      const dogId = await newDog();
+      const data = await form(partsOf(syntheticDog({ seed: 1, markers: SMALL })), {
+        original: new Uint8Array(9 * MB),
+        fields: { padding: blob(new Uint8Array(8 * MB)) },
+      });
+      const path = `/api/genetics/dogs/${dogId}/dna`;
+      await refusedAsTooLarge(await call("POST", path, "owner", data, headers));
+      await expectNothingStored(dogId);
+    });
+
+    it("stops reading a request at the limit", async () => {
+      const dogId = await newDog();
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= 64 * MB) return controller.close();
+          sent += MB;
+          controller.enqueue(new Uint8Array(MB));
+        },
+      });
+      const request = new Request(`http://localhost/api/genetics/dogs/${dogId}/dna`, {
+        method: "POST",
+        body,
+        duplex: "half",
+        headers: {
+          Authorization: `Bearer ${token(user("owner"))}`,
+          "Content-Type": "multipart/form-data; boundary=x",
+        },
+      } as RequestInit);
+      await refusedAsTooLarge(await worker.fetch(request, env as never));
+      expect(sent).toBeLessThan(20 * MB);
+    });
+
     it("refuses a body that is not a form", async () => {
       const dogId = await newDog();
       const res = await call("POST", `/api/genetics/dogs/${dogId}/dna`, "owner", "junk", {
@@ -599,6 +661,27 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       expect(await genotypeRow(dogId)).toBeUndefined();
       expect(await storedLists()).toHaveLength(1);
       expect(env.CERTIFICATES_BUCKET.keys()).toHaveLength(1);
+    });
+
+    it("refuses a list under a quarter the size of the club's", async () => {
+      await uploadOk(await newDog(), syntheticDog({ seed: 1, markers: 44_000 }));
+      const dogId = await newDog();
+      // Every one of its markers is on the club's list.
+      const res = await upload(dogId, syntheticDog({ seed: 2, markers: 10_999 }));
+      expect(res.status).toBe(422);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("MARKER_MISMATCH");
+      expect(await genotypeRow(dogId)).toBeUndefined();
+      expect(await storedLists()).toHaveLength(1);
+      expect((await upload(dogId, syntheticDog({ seed: 2, markers: 11_000 }))).status).toBe(201);
+    });
+
+    // The two chips in use hold 82,434 and 229,921 markers: the same proportion here.
+    it.each([
+      ["small chip after the large", 29_300, 10_500],
+      ["large chip after the small", 10_500, 29_300],
+    ])("accepts the %s", async (_, first, second) => {
+      await uploadOk(await newDog(), syntheticDog({ seed: 1, markers: first }));
+      await uploadOk(await newDog(), syntheticDog({ seed: 2, markers: second }));
     });
 
     it("survives two uploads at once for one dog", async () => {
@@ -649,6 +732,30 @@ describe.skipIf(!hasDb)("genetics routes", () => {
   });
 
   describe("after an upload is committed", () => {
+    it("removes every other file stored for the dog, and no other dog's", async () => {
+      const dogId = await newDog();
+      const other = `genetics/${randomUUID()}/kept`;
+      await env.CERTIFICATES_BUCKET.put(other, "x");
+      // More than a page of leftovers.
+      for (const name of ["a", "b", "c"]) {
+        await env.CERTIFICATES_BUCKET.put(`genetics/${dogId}/${name}`, "x");
+      }
+      await uploadOk(dogId, syntheticDog({ seed: 1, markers: SMALL }));
+      const { original_key } = await genotypeRow(dogId);
+      expect(env.CERTIFICATES_BUCKET.keys()).toEqual([original_key, other].sort());
+    });
+
+    it("reports success even if old files cannot be removed", async () => {
+      const dogId = await newDog();
+      env.CERTIFICATES_BUCKET.list = async () => {
+        throw new Error("storage down");
+      };
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      await uploadOk(dogId, syntheticDog({ seed: 1, markers: SMALL }));
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(dogId), expect.any(Error));
+      log.mockRestore();
+    });
+
     it("reports success even if the duplicate check fails", async () => {
       const dogId = await newDog();
       const checked = await checkUpload(
@@ -909,6 +1016,62 @@ describe.skipIf(!hasDb)("genetics routes", () => {
       expect(warnings).toEqual([
         { code: "DUPLICATE", message: expect.any(String), dogName: "Synthetic First" },
       ]);
+    });
+
+    const warningLogs = (dogId: string) =>
+      db
+        .select({ changes: dogAuditLogs.changes, member: dogAuditLogs.member_id })
+        .from(dogAuditLogs)
+        .where(and(eq(dogAuditLogs.dog_id, dogId), eq(dogAuditLogs.action, "dna_warning")));
+
+    it("records the codes, and nothing about the other dog, in the audit log", async () => {
+      const first = await newDog("owner", { registered_name: "Synthetic First" });
+      await uploadOk(first, dna());
+      expect(await warningLogs(first)).toEqual([]);
+      const second = await newDog("stranger", { sex: "female" });
+      await uploadOk(second, dna(), { as: "admin" });
+
+      const logs = await warningLogs(second);
+      expect(logs).toEqual([
+        {
+          member: memberId.admin,
+          changes: ["DUPLICATE", "SEX_MISMATCH"].map((code) => ({
+            field: "dna_warning",
+            old: null,
+            new: code,
+          })),
+        },
+      ]);
+      const actions = async (who: Who) =>
+        (
+          (await (await call("GET", `/api/admin/dogs/${second}/audit-log`, who)).json()) as {
+            data: { action: string }[];
+          }
+        ).data.map((entry) => entry.action);
+      expect(await actions("admin")).toContain("dna_warning");
+      expect(await actions("registrar")).not.toContain("dna_warning");
+    });
+
+    it("keeps the upload when the warning cannot be recorded", async () => {
+      const dogId = await newDog("owner", { sex: "female" });
+      const name = `fail_warning_${nonce}`;
+      await db.execute(
+        sql.raw(`create function ${name}() returns trigger language plpgsql as
+          $$ begin raise exception 'forced'; end $$`)
+      );
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await db.execute(
+          sql.raw(`create trigger ${name} before insert on dog_audit_logs for each row
+            when (new.dog_id = '${dogId}' and new.action = 'dna_warning') execute function ${name}()`)
+        );
+        expect((await uploadOk(dogId, dna())).map((w) => w.code)).toEqual(["SEX_MISMATCH"]);
+        expect(log).toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+        await db.execute(sql.raw(`drop function ${name}() cascade`));
+      }
+      expect(await genotypeRow(dogId)).toBeDefined();
     });
 
     it("cannot be used to probe another dog's genotypes", async () => {

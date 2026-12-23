@@ -1,3 +1,6 @@
+/** The most markers one file may hold. */
+export const MAX_MARKERS = 300_000;
+
 /** Markers in canonical order: chromosome, then position, then name. */
 export interface MarkerList {
   chrom: Uint8Array;

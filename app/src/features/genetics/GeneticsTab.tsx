@@ -9,6 +9,7 @@ import { useCurrentMember } from "@/hooks/useCurrentMember";
 import { useTiers } from "@/hooks/useTiers";
 import { api } from "@/lib/api";
 import { DnaUploadForm, Tick } from "./DnaUploadForm";
+import { useSeesAllDogs } from "./useSeesAllDogs";
 import {
   consentKey,
   errorText,
@@ -29,7 +30,7 @@ const LABS: Record<string, string> = { embark: "Embark" };
 
 const STATUS_WORDS: Record<Exclude<ParentStatus["status"], "mismatch">, string> = {
   consistent: "Fits",
-  unclear: "Unclear. The club has been asked to look at it.",
+  unclear: "Unclear. It is on the club's list to look at.",
   insufficient: "Not enough markers to tell",
   no_dna: "No DNA on file for this parent",
   pending: "Not checked yet",
@@ -215,6 +216,9 @@ function DnaOnFile({
               meaning="The share of DNA markers where this dog carries two different letters."
             />
           </dl>
+          {percentiles?.preliminary && (
+            <p className="text-sm text-gray-600">These percentiles come from a preliminary map.</p>
+          )}
           <p className="text-sm text-gray-600">
             May differ from your lab's figures, which are calculated differently.
           </p>
@@ -234,7 +238,7 @@ function DnaOnFile({
       ) : (
         <p className="text-sm text-gray-600">
           {approved
-            ? "Position appears when the club next updates the map"
+            ? "Its position appears when the club builds or updates the map."
             : "Appears on the map once the club approves this dog."}
         </p>
       )}
@@ -278,6 +282,8 @@ function Parents({
   approved: boolean;
   canManage: boolean;
 }) {
+  const seesAllDogs = useSeesAllDogs();
+
   return (
     <div>
       <h3 className="text-sm font-semibold text-gray-900 mb-2">Listed parents</h3>
@@ -290,23 +296,26 @@ function Parents({
             <p>
               {status === "mismatch"
                 ? `This dog's DNA does not fit its listed ${role}, ${parentName}.`
-                : STATUS_WORDS[status]}
+                : status === "unclear" && outcome
+                  ? "Unclear."
+                  : STATUS_WORDS[status]}
               {/* Once the club has ruled out the file or given up, the advice on files is past. */}
               {status === "mismatch" &&
                 (!outcome || outcome === "wrong_file") &&
                 ` A mixed-up file is a common cause. ${
                   canManage
-                    ? "Check the sample number against your Embark account and replace the file if it is wrong. If the file is right, contact the club."
+                    ? `It may be this dog's file or the ${role}'s. Check this file's sample number against the dog's Embark results and replace it if it is wrong. If it is right, ask the club to check.`
                     : approved
-                      ? "The dog's owner sees this too."
-                      : "The owner sees this once the club approves the dog."
+                      ? "Its owner, if it has one, sees this too."
+                      : "Its owner, if it has one, sees this once the club approves the dog."
                 }`}
             </p>
             {outcome && <p>{OUTCOME_WORDS[outcome]}</p>}
           </li>
         ))}
       </ul>
-      {!approved && parents.some((parent) => parent.status === "pending") && (
+      {/* Whoever sees all dogs is shown the results before approval. */}
+      {!approved && !seesAllDogs && parents.some((parent) => parent.status === "pending") && (
         <p className="mt-2 text-sm text-gray-600">
           Parent results appear once the club approves this dog.
         </p>

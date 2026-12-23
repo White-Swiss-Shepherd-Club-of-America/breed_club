@@ -17,6 +17,10 @@ const MIN_COMPARED = 10_000;
 /** Opposite percentages: below the first is consistent, above the second is a mismatch. */
 export const CONSISTENT_BELOW = 0.1;
 export const MISMATCH_ABOVE = 0.3;
+/** Above this, the listed parents cannot both be right, or a file is mixed up. */
+export const TRIO_LIMIT_PCT = 0.3;
+/** The longest note a reviewer can leave on a parent check. */
+export const REVIEW_NOTE_MAX = 2000;
 
 /** Letters in common for two codes (a << 4 | b), or NOT_COMPARED if either is missing. */
 const NOT_COMPARED = 3;

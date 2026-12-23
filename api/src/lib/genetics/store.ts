@@ -1,7 +1,8 @@
 /** Stored DNA: the core marker list, core genotypes and removal. */
-import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 import {
   computeFigures,
+  CONSISTENT_BELOW,
   decodeChromPos,
   METHOD_VERSION,
   pack,
@@ -210,6 +211,50 @@ export async function rebuildCore(
   return rebuilt;
 }
 
+/** Deletes the files stored for a dog, all of them or all but `keep`. */
+export async function deleteDnaFiles(
+  env: Pick<Env, "CERTIFICATES_BUCKET">,
+  dogId: string,
+  keep?: string
+): Promise<void> {
+  let cursor: string | undefined;
+  do {
+    const page = await env.CERTIFICATES_BUCKET.list({ prefix: dnaPrefix(dogId), cursor });
+    const keys = page.objects.map((object) => object.key).filter((key) => key !== keep);
+    if (keys.length) await env.CERTIFICATES_BUCKET.delete(keys);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+}
+
+/**
+ * The other parent's check of each pup carries a trio figure made from this dog's
+ * DNA, which goes with it. A check flagged only because of that figure goes too,
+ * to be computed again.
+ */
+async function forgetTrio(
+  tx: Database,
+  removed: (typeof parentageChecks.$inferSelect)[],
+  dogId: string
+) {
+  for (const check of removed) {
+    if (check.parent_id !== dogId || check.trio_pct === null) continue;
+    const madeWithIt = and(
+      eq(parentageChecks.dog_id, check.dog_id),
+      eq(parentageChecks.trio_pct, check.trio_pct)
+    );
+    await tx
+      .delete(parentageChecks)
+      .where(
+        and(
+          madeWithIt,
+          eq(parentageChecks.verdict, "unclear"),
+          lt(parentageChecks.opposite_pct, CONSISTENT_BELOW)
+        )
+      );
+    await tx.update(parentageChecks).set({ trio_pct: null }).where(madeWithIt);
+  }
+}
+
 /**
  * Removes a dog's DNA: the rows, then whatever `alsoDelete` does, and the R2
  * objects last, just before the commit. A failure at any step rolls the database
@@ -237,9 +282,11 @@ export async function deleteDogDna(
       .where(eq(dogs.id, dogId))
       .for("update");
 
-    await tx
+    const checks = await tx
       .delete(parentageChecks)
-      .where(or(eq(parentageChecks.dog_id, dogId), eq(parentageChecks.parent_id, dogId)));
+      .where(or(eq(parentageChecks.dog_id, dogId), eq(parentageChecks.parent_id, dogId)))
+      .returning();
+    await forgetTrio(tx, checks, dogId);
     // Genotypes before results, the order uploads and rebuilds write them in.
     const removed = await tx
       .delete(dogGenotypes)
@@ -249,13 +296,7 @@ export async function deleteDogDna(
     await alsoDelete?.(tx, dog, removed.length > 0);
 
     try {
-      let cursor: string | undefined;
-      do {
-        const page = await env.CERTIFICATES_BUCKET.list({ prefix: dnaPrefix(dogId), cursor });
-        const keys = page.objects.map((object) => object.key);
-        if (keys.length) await env.CERTIFICATES_BUCKET.delete(keys);
-        cursor = page.truncated ? page.cursor : undefined;
-      } while (cursor);
+      await deleteDnaFiles(env, dogId);
     } catch (err) {
       console.error(`removing DNA files failed for dog ${dogId}`, err);
       throw new ApiError(

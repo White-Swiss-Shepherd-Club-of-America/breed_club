@@ -661,7 +661,7 @@ describe.skipIf(!hasDb)("map and comparison", () => {
 
   describe("GET /dogs/:id", () => {
     interface View {
-      percentiles: { froh: number; heterozygosity: number } | null;
+      percentiles: { froh: number; heterozygosity: number; preliminary: boolean } | null;
       placement: { mapLabel: string; preliminary: boolean } | null;
     }
     const view = async (id: string, who: Who = "owner") => {
@@ -671,6 +671,7 @@ describe.skipIf(!hasDb)("map and comparison", () => {
     const percentiles = {
       froh: expect.closeTo(31, 3),
       heterozygosity: expect.closeTo(40, 3),
+      preliminary: true,
     };
 
     it("has neither percentiles nor a place without a map", async () => {
@@ -693,6 +694,14 @@ describe.skipIf(!hasDb)("map and comparison", () => {
       }
       const res = await call(`/dogs/${id}/consent`, "owner", "PATCH", { researchConsent: true });
       expect(await res.json()).toMatchObject({ percentiles, placement: onMap });
+    });
+
+    it("does not call the percentiles of a full map preliminary", async () => {
+      const map = await newMap();
+      await db.update(geneticMaps).set({ is_preliminary: false }).where(eq(geneticMaps.id, map));
+      const id = await newDog();
+      await giveDna(id);
+      expect((await view(id)).percentiles).toEqual({ ...percentiles, preliminary: false });
     });
 
     it("has no place while the dog will not appear on the map page", async () => {

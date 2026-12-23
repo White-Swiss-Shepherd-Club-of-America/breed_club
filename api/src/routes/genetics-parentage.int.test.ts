@@ -134,7 +134,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
     return dog.id;
   }
 
-  async function upload(dogId: string, dna: SyntheticDog) {
+  async function upload(dogId: string, dna: SyntheticDog, as: Who = "admin") {
     const chromPos = encodeChromPos(dna.markers);
     const markerNames = dna.markers.names.join("\n");
     const checksum = Buffer.from(
@@ -153,7 +153,7 @@ describe.skipIf(!hasDb)("parent checks", () => {
       researchConsent: "false",
     };
     for (const [key, value] of Object.entries(fields)) data.set(key, value);
-    const res = await call("POST", `/dogs/${dogId}/dna`, "admin", data);
+    const res = await call("POST", `/dogs/${dogId}/dna`, as, data);
     expect(res.status).toBe(201);
   }
 
@@ -458,6 +458,22 @@ describe.skipIf(!hasDb)("parent checks", () => {
       expect(await review()).toMatchObject([{ dog: { id: pup }, verdict: "mismatch" }]);
     });
 
+    it("is not compared when someone who may not see all dogs opens or uploads", async () => {
+      const sire = await dogWith(sireDna);
+      const dam = await dogWith(damDna);
+      const pup = await dogWith(pupDna, { status: "pending" });
+      await relist(pup, { sire_id: sire, dam_id: dam });
+      // Otherwise the time a request takes would tell which listed parents have DNA.
+      for (const id of [sire, pup]) {
+        await parents(id);
+        expect(await storedChecks(pup)).toEqual([]);
+        await upload(id, id === sire ? sireDna : pupDna, "owner");
+        expect(await storedChecks(pup)).toEqual([]);
+      }
+      await parents(sire, "admin");
+      expect(await storedChecks(pup)).toHaveLength(2);
+    });
+
     it("shows its owner the result and the review once it is approved", async () => {
       const brother = await dogWith(brotherDna);
       const pup = await dogWith(pupDna, { status: "pending", sire_id: brother });
@@ -511,6 +527,37 @@ describe.skipIf(!hasDb)("parent checks", () => {
       await relist(pup, { sire_id: null });
       expect(await statuses(pup)).toEqual({ dam: "consistent" });
     });
+
+    const removeDna = async (dogId: string) =>
+      expect((await call("DELETE", `/dogs/${dogId}`, "admin")).status).toBe(204);
+
+    it("drops a flag that rested on the deleted parent's DNA", async () => {
+      const { sire, dam, pup } = await damTwice();
+      await parents(pup);
+      expect(await storedChecks(pup)).toHaveLength(2);
+      await removeDna(sire);
+      expect(await storedChecks(pup)).toEqual([]);
+      expect(await statuses(pup)).toEqual({ sire: "no_dna", dam: "consistent" });
+      expect((await storedChecks(pup)).map((c) => c.parent_id)).toEqual([dam]);
+    });
+
+    it.each(["sire", "dam"] as const)(
+      "forgets the figure made from a deleted %s, keeping the other parent's check",
+      async (gone) => {
+        // A wrong sire and the right dam: the pair does not fit together.
+        const ids = { sire: await dogWith(brotherDna), dam: await dogWith(damDna) };
+        const pup = await dogWith(pupDna, { sire_id: ids.sire, dam_id: ids.dam });
+        const flagged = (await review()).find((c) => c.role === "sire")!;
+        expect((await patch(flagged.id, record("unresolved", "asked"))).status).toBe(200);
+        const other = gone === "sire" ? "dam" : "sire";
+        const find = async () => (await storedChecks(pup)).find((c) => c.role === other)!;
+        const before = await find();
+        expect(before.trio_pct).toBeGreaterThan(0.3);
+
+        await removeDna(ids[gone]);
+        expect(await storedChecks(pup)).toEqual([{ ...before, trio_pct: null }]);
+      }
+    );
 
     it("never serves a trio figure from a file that has been replaced", async () => {
       const { sire, pup } = await damTwice();

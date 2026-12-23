@@ -126,7 +126,13 @@ export async function placeUpload(
         eq(geneticMapIndexes.marker_list_id, dog.coreListId)
       )
     );
-  if (!index) return null;
+  if (!index) {
+    console.warn(
+      "the active map has no index for a dog's markers: run genetics:load-map again, " +
+        "or rebuild the map if that does not help"
+    );
+    return null;
+  }
   const [x, y, z] = placeDog(dog.codes, index.data, map.isFounder);
   return { map_id: map.id, x, y, z };
 }

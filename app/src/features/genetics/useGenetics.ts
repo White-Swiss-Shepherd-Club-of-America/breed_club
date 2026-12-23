@@ -28,7 +28,7 @@ export interface DogGenetics {
   researchConsent: boolean;
   figures: Figures | null;
   /** 0 to 100, among the founding dogs of the club's map. Null without DNA or a map. */
-  percentiles: { froh: number; heterozygosity: number } | null;
+  percentiles: { froh: number; heterozygosity: number; preliminary: boolean } | null;
   placement: { mapLabel: string; preliminary: boolean } | null;
   parents: ParentStatus[];
 }

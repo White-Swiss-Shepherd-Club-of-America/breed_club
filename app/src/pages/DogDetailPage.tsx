@@ -1340,6 +1340,14 @@ const FIELD_LABELS: Record<string, string> = {
   health_rating: "Health Rating",
   approved_by: "Approved By",
   approved_at: "Approved At",
+  dna_warning: "Warning",
+};
+
+const ACTION_LABELS: Record<string, string> = { dna_warning: "DNA warning" };
+
+const DNA_WARNING_WORDS: Record<string, string> = {
+  DUPLICATE: "File nearly matches another dog's",
+  SEX_MISMATCH: "DNA sex differs from the registry",
 };
 
 function formatAuditValue(value: unknown): string {
@@ -1384,7 +1392,7 @@ function EditHistoryTab({ dogId }: { dogId: string }) {
                     : "bg-blue-100 text-blue-800"
               }`}
             >
-              {log.action}
+              {ACTION_LABELS[log.action] ?? log.action}
             </span>
             <span className="text-sm text-gray-700 font-medium">{log.member_name}</span>
             <span className="text-xs text-gray-400 ml-auto">{new Date(log.created_at).toLocaleString()}</span>
@@ -1408,7 +1416,9 @@ function EditHistoryTab({ dogId }: { dogId: string }) {
                       {formatAuditValue(change.old)}
                     </td>
                     <td className="py-1 text-green-600 font-mono">
-                      {formatAuditValue(change.new)}
+                      {change.field === "dna_warning"
+                        ? (DNA_WARNING_WORDS[String(change.new)] ?? String(change.new))
+                        : formatAuditValue(change.new)}
                     </td>
                   </tr>
                 ))}

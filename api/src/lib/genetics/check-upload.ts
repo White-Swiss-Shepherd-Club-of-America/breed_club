@@ -1,12 +1,13 @@
 /**
  * Checks an upload before anything is stored. Nothing the client computed is
  * trusted, and nothing here makes an object per marker: a request has little
- * CPU time and a file can hold 230,000 markers.
+ * CPU time and a file can hold 300,000 markers.
  */
 import { and, eq, ne } from "drizzle-orm";
 import {
   CONSENT_VERSION,
   decodeChromPos,
+  MAX_MARKERS,
   pack,
   reduceCodes,
   unpack,
@@ -18,7 +19,6 @@ import { getCoreList, loadLocations, type CoreList } from "./store.js";
 
 const MAX_ORIGINAL_BYTES = 10 * 1024 * 1024;
 const MIN_MARKERS = 10_000;
-const MAX_MARKERS = 1_000_000;
 const MAX_NAME_LENGTH = 100;
 const MAX_SAMPLE_LENGTH = 100;
 const AUTOSOMES = 38;
@@ -26,6 +26,8 @@ const MAX_CHROMOSOME = 42;
 const MIN_CALL_RATE = 0.9;
 /** Share of the smaller list's markers that must also be on the other list. */
 const MIN_OVERLAP = 0.9;
+/** A list's smallest size next to the core's. The two chips in use are at 0.36. */
+const MIN_SIZE_SHARE = 0.25;
 
 export interface CheckedUpload {
   original: Uint8Array;
@@ -184,7 +186,7 @@ export async function checkUpload(
   const count = known ? known.count : newList!.count;
 
   if (count < MIN_MARKERS || count > MAX_MARKERS) {
-    throw badRequest("A file must have 10,000 to 1,000,000 markers");
+    throw badRequest("A file must have 10,000 to 300,000 markers");
   }
   const genotypes = await filePart(form, "genotypes", Math.ceil(MAX_MARKERS / 2));
   if (genotypes.length !== Math.ceil(count / 2)) {
@@ -217,7 +219,11 @@ export async function checkUpload(
   let core: CoreList | null = null;
   if (current) {
     const size = current.chrom.length;
-    if (unused && countShared(locations, current) < MIN_OVERLAP * Math.min(count, size)) {
+    const tooSmall = count < MIN_SIZE_SHARE * size;
+    if (
+      unused &&
+      (tooSmall || countShared(locations, current) < MIN_OVERLAP * Math.min(count, size))
+    ) {
       throw unprocessable(
         "MARKER_MISMATCH",
         "This file's markers don't match the DNA files this club already has. Contact the club."

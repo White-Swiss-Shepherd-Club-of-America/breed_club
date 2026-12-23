@@ -26,7 +26,11 @@ import { Hono, type Context } from "hono";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { hasPermission, type AuthContext } from "@breed-club/shared";
-import { compareDogs, percentileOf } from "@breed-club/shared/genetics";
+import {
+  compareDogs,
+  percentileOf,
+  REVIEW_NOTE_MAX,
+} from "@breed-club/shared/genetics";
 import type { Env } from "../lib/types.js";
 import type { Database } from "../db/client.js";
 import { requireLevel, requirePermission } from "../middleware/rbac.js";
@@ -67,8 +71,8 @@ type AppContext = Context<{
   };
 }>;
 
-/** Above the largest honest upload: a 10 MB original and a million markers. */
-const MAX_REQUEST_BYTES = 40 * 1024 * 1024;
+/** Room for a 10 MB original and 300,000 markers with names of up to about 13 letters. */
+const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const consentSchema = z.object({ researchConsent: z.boolean() });
@@ -78,8 +82,8 @@ const reviewSchema = z
   .object({
     outcome: outcomeSchema.optional(),
     previousOutcome: outcomeSchema.optional(),
-    note: z.string().trim().max(2000).optional(),
-    previousNote: z.string().max(2000).nullable().optional(),
+    note: z.string().trim().max(REVIEW_NOTE_MAX).optional(),
+    previousNote: z.string().max(REVIEW_NOTE_MAX).nullable().optional(),
   })
   .refine(
     (r) =>
@@ -157,11 +161,16 @@ async function parentsFor(c: AppContext, dogId: string, approved: boolean) {
   return parents.map((parent) => ({ ...parent, status: "pending" as const, outcome: null }));
 }
 
-/** Brings parent checks up to date. A failure never fails the request. */
+/**
+ * Brings parent checks up to date. A failure never fails the request. Unless the
+ * viewer sees all dogs, only approved dogs have their parents checked: otherwise
+ * the time taken would tell, of any dog listed for a new one, whether it has DNA.
+ */
 const checkParents = (c: AppContext, dogId?: string) =>
   runNeededParentChecks(c.get("db"), c.get("clubId"), {
     dogId,
     limit: CHECKS_PER_REQUEST,
+    approvedOnly: !hasPermission(c.get("auth")!, "genetics:view_all"),
   }).catch((err) => console.error("parent checks failed", err));
 
 const log = (c: AppContext, dogId: string, action: DnaAction, changes: AuditChange[] = []) =>
@@ -172,6 +181,28 @@ const log = (c: AppContext, dogId: string, action: DnaAction, changes: AuditChan
     action,
     changes,
   });
+
+/**
+ * The multipart body, read no further than the size limit, whatever
+ * Content-Length says or if there is none.
+ */
+async function readForm(c: AppContext): Promise<FormData> {
+  const tooLarge = () => badRequest("Upload too large");
+  if (Number(c.req.header("Content-Length") ?? 0) > MAX_REQUEST_BYTES) throw tooLarge();
+  const chunks: Uint8Array[] = [];
+  const reader = c.req.raw.body?.getReader();
+  for (let size = 0; reader; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_REQUEST_BYTES) throw tooLarge();
+    chunks.push(value);
+  }
+  const headers = { "Content-Type": c.req.header("Content-Type") ?? "" };
+  return new Response(new Blob(chunks as BlobPart[]), { headers }).formData().catch(() => {
+    throw badRequest("Expected a multipart form");
+  });
+}
 
 async function view(c: AppContext, dogId: string, canManage: boolean) {
   const [row] = await c
@@ -229,6 +260,7 @@ async function view(c: AppContext, dogId: string, canManage: boolean) {
         ? {
             froh: percentileOf(map.froh, row.figures.froh),
             heterozygosity: percentileOf(map.heterozygosity, row.figures.heterozygosity),
+            preliminary: map.preliminary,
           }
         : null,
     placement: onMap ? { mapLabel: map.label, preliminary: map.preliminary } : null,
@@ -248,12 +280,7 @@ geneticsRoutes.get("/marker-lists/:checksum", requireLevel(10), async (c) => {
 geneticsRoutes.post("/dogs/:id/dna", requireLevel(10), async (c) => {
   const { auth, dog } = await dogFor(c, canManageDogGenetics);
 
-  if (Number(c.req.header("Content-Length") ?? 0) > MAX_REQUEST_BYTES) {
-    throw badRequest("Upload too large");
-  }
-  const form = await c.req.formData().catch(() => {
-    throw badRequest("Expected a multipart form");
-  });
+  const form = await readForm(c);
   const db = c.get("db");
   const warnings = await storeUpload(
     { env: c.env, db, auth, clubId: c.get("clubId"), dogId: dog.id },

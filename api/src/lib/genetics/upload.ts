@@ -17,7 +17,13 @@ import type { Env } from "../types.js";
 import { canManageDogGenetics } from "./access.js";
 import type { CheckedUpload } from "./check-upload.js";
 import { placeUpload } from "./placement.js";
-import { dnaPrefix, makeFingerprint, rebuildCore, resultValues } from "./store.js";
+import {
+  deleteDnaFiles,
+  dnaPrefix,
+  makeFingerprint,
+  rebuildCore,
+  resultValues,
+} from "./store.js";
 
 export interface Warning {
   code: "DUPLICATE" | "SEX_MISMATCH";
@@ -89,6 +95,20 @@ function sexWarning(figures: Figures, registered: string | null): Warning | null
     message: `The DNA looks ${sex}, but this dog is registered as ${registered}. Check that it is the right file.`,
   };
 }
+
+/**
+ * Leaves only the current file: the replaced one and any that an earlier failure
+ * left behind. Under the dog's lock, so that no upload is half way through.
+ */
+const removeOtherFiles = ({ env, db, dogId }: Target) =>
+  db.transaction(async (tx) => {
+    await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, dogId)).for("update");
+    const [current] = await tx
+      .select({ key: dogGenotypes.original_key })
+      .from(dogGenotypes)
+      .where(eq(dogGenotypes.dog_id, dogId));
+    await deleteDnaFiles(env, dogId, current?.key);
+  });
 
 export async function storeUpload(target: Target, upload: CheckedUpload): Promise<Warning[]> {
   const { env, db, auth, clubId, dogId } = target;
@@ -193,7 +213,7 @@ export async function storeUpload(target: Target, upload: CheckedUpload): Promis
         action: previous ? "dna_replace" : "dna_upload",
         changes: [{ field: "research_consent", old: null, new: upload.researchConsent }],
       });
-      return { oldKey: previous?.key, coreListId, sex: dog.sex };
+      return { coreListId, sex: dog.sex };
     })
     .catch(async (err) => {
       if (written) {
@@ -205,11 +225,9 @@ export async function storeUpload(target: Target, upload: CheckedUpload): Promis
     });
 
   // The upload is committed: from here on, failures are logged, not reported.
-  if (saved.oldKey) {
-    await env.CERTIFICATES_BUCKET.delete(saved.oldKey).catch((err) =>
-      console.error(`removing a replaced DNA file failed for dog ${dogId}`, err)
-    );
-  }
+  await removeOtherFiles(target).catch((err) =>
+    console.error(`removing replaced DNA files failed for dog ${dogId}`, err)
+  );
   // A list that just became the core leaves earlier dogs behind. Catch some up
   // now so the duplicate check can see them; the hourly job does the rest.
   if (upload.unusedList && !upload.core) {
@@ -225,5 +243,16 @@ export async function storeUpload(target: Target, upload: CheckedUpload): Promis
     }),
     sexWarning(figures, saved.sex),
   ];
-  return warnings.filter((w): w is Warning => w !== null);
+  const found = warnings.filter((w): w is Warning => w !== null);
+  // How admins hear of them. Codes only: the log never says which other dog.
+  if (found.length) {
+    await logDnaEvent(db, {
+      clubId,
+      dogId,
+      memberId: auth.memberId!,
+      action: "dna_warning",
+      changes: found.map(({ code }) => ({ field: "dna_warning", old: null, new: code })),
+    }).catch((err) => console.error(`recording DNA warnings failed for dog ${dogId}`, err));
+  }
+  return found;
 }

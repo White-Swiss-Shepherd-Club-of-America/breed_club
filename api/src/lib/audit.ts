@@ -122,7 +122,8 @@ export type DnaAction =
   | "dna_replace"
   | "dna_download"
   | "dna_delete"
-  | "dna_consent";
+  | "dna_consent"
+  | "dna_warning";
 
 /**
  * Log something done with a dog's DNA; never genotypes. These entries show that
