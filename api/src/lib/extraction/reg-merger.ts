@@ -395,16 +395,18 @@ export async function autoCreateMissingOrgs(
     }
 
     // Create new organization
+    const name = `${reg.organization_name} (${reg.organization_abbreviation})`;
     const [newOrg] = await db
       .insert(organizations)
       .values({
         club_id: clubId,
-        name: `${reg.organization_name} (${reg.organization_abbreviation})`,
+        name,
         type: "kennel_club",
         country: reg.organization_country,
         is_active: true,
         sort_order: 100, // put at end, admin can reorder
       })
+      .onConflictDoNothing({ target: [organizations.club_id, organizations.name] })
       .returning({ id: organizations.id });
 
     if (newOrg) {
@@ -412,7 +414,15 @@ export async function autoCreateMissingOrgs(
         `[reg-merger] Auto-created organization: ${reg.organization_abbreviation} (${reg.organization_name}) → ${newOrg.id}`
       );
       updated[i] = { ...reg, organization_id: newOrg.id };
+      continue;
     }
+
+    // The name is taken, by one of another type or one created just now.
+    const [existing] = await db
+      .select({ id: organizations.id })
+      .from(organizations)
+      .where(and(eq(organizations.club_id, clubId), eq(organizations.name, name)));
+    if (existing) updated[i] = { ...reg, organization_id: existing.id };
   }
 
   return updated;

@@ -365,14 +365,25 @@ async function determineCertVersion(
   return version ?? null;
 }
 
+type LinkInput = Pick<
+  typeof healthTestTypeOrgs.$inferSelect,
+  "health_test_type_id" | "organization_id" | "thresholds" | "result_schema"
+>;
+
+/** Everything a dog's rating is computed from. */
+export interface RatingInputs {
+  clearances: Array<ClearanceInput & { result: string; result_data: Record<string, unknown> | null }>;
+  links: LinkInput[];
+  testTypes: TestTypeInput[];
+  config: RatingConfig;
+  certVersion: CertVersionInfo | null;
+}
+
 /**
- * Fetch all necessary data, compute health rating, and update the dog record.
+ * Fetch what a dog's rating is computed from.
  * Uses cert version system if versions exist for the club.
  */
-export async function recomputeHealthRating(
-  db: Database,
-  dogId: string
-): Promise<HealthRating | null> {
+export async function loadRatingInputs(db: Database, dogId: string): Promise<RatingInputs | null> {
   // Get the dog's club_id and date_of_death
   const dog = await db.query.dogs.findFirst({
     where: eq(dogs.id, dogId),
@@ -467,9 +478,23 @@ export async function recomputeHealthRating(
           .from(healthTestTypeOrgs)
       : [];
 
+  return {
+    // When a cert version is active, only score clearances for tests in that version
+    clearances: requiredIdSet
+      ? allClearances.filter((c) => requiredIdSet.has(c.health_test_type_id))
+      : allClearances,
+    links: orgLinks,
+    testTypes: testTypesForRating,
+    config,
+    certVersion: certVersion ? { id: certVersion.id, name: certVersion.version_name } : null,
+  };
+}
+
+/** Compute a rating from loaded inputs. No database access. */
+export function rateInputs({ clearances, links, testTypes, config, certVersion }: RatingInputs): HealthRating {
   const orgThresholds = new Map<string, RatingThresholds | null>();
   const orgSchemas = new Map<string, unknown>();
-  for (const link of orgLinks) {
+  for (const link of links) {
     const key = `${link.health_test_type_id}:${link.organization_id}`;
     orgThresholds.set(key, link.thresholds as RatingThresholds | null);
     orgSchemas.set(key, link.result_schema);
@@ -478,7 +503,7 @@ export async function recomputeHealthRating(
   // Back-fill result_score for clearances where it is null but can be derived from
   // the stored result string + org result_schema (handles clearances created before
   // scoring was implemented, or via import paths that skipped computeResultScores).
-  const clearancesWithScores = allClearances.map((c) => {
+  const clearancesWithScores = clearances.map((c) => {
     if (c.result_score != null || c.result_score_left != null || c.result_score_right != null) {
       return c; // already scored
     }
@@ -492,23 +517,19 @@ export async function recomputeHealthRating(
     return { ...c, ...computed };
   });
 
-  // When a cert version is active, only score clearances for tests in that version
-  const clearancesForRating = requiredIdSet
-    ? clearancesWithScores.filter((c) => requiredIdSet.has(c.health_test_type_id))
-    : clearancesWithScores;
+  return computeHealthRating(clearancesWithScores, testTypes, orgThresholds, config, certVersion);
+}
 
-  // Compute with version info
-  const versionInfo: CertVersionInfo | null = certVersion
-    ? { id: certVersion.id, name: certVersion.version_name }
-    : null;
-
-  const rating = computeHealthRating(
-    clearancesForRating,
-    testTypesForRating,
-    orgThresholds,
-    config,
-    versionInfo
-  );
+/**
+ * Fetch all necessary data, compute health rating, and update the dog record.
+ */
+export async function recomputeHealthRating(
+  db: Database,
+  dogId: string
+): Promise<HealthRating | null> {
+  const inputs = await loadRatingInputs(db, dogId);
+  if (!inputs) return null;
+  const rating = rateInputs(inputs);
 
   // Update dog record
   await db.update(dogs).set({ health_rating: rating }).where(eq(dogs.id, dogId));

@@ -193,7 +193,10 @@ export const organizations = pgTable(
     sort_order: integer("sort_order").notNull().default(0),
     created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (t) => [index("idx_organizations_club").on(t.club_id)]
+  (t) => [
+    index("idx_organizations_club").on(t.club_id),
+    uniqueIndex("idx_organizations_club_name").on(t.club_id, t.name),
+  ]
 );
 
 // ─── Dogs ───────────────────────────────────────────────────────────────────

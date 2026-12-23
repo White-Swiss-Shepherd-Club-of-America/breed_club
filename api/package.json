@@ -16,6 +16,7 @@
     "db:push": "dotenv -e ../.env -- drizzle-kit push",
     "db:studio": "dotenv -e ../.env -- drizzle-kit studio",
     "db:seed": "dotenv -e ../.env -- tsx src/db/seed.ts",
+    "db:merge-organizations": "dotenv -e ../.env -- tsx src/db/merge-duplicate-organizations.ts",
     "db:setup-club": "dotenv -e ../.env -- tsx src/db/setup-club.ts",
     "genetics:build-map": "dotenv -e ../.env -- tsx src/scripts/genetics/build-map.ts",
     "genetics:load-map": "dotenv -e ../.env -- tsx src/scripts/genetics/load-map.ts"
