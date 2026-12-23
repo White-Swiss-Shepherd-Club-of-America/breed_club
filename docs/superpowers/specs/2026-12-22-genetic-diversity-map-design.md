@@ -148,7 +148,7 @@ Genetic map · <club's label>                       Axes 1 2 3 · 11% of variati
 |        ●        ·                           |
 |   ·         ●        ·                      |   Compare
 +---------------------------------------------+   [ Nova ] with [ Sif ]
-Drag to rotate · scroll to zoom   [Reset view]    Shared DNA 84%
+Drag to rotate · scroll to zoom   [Reset view]    Matching DNA letters 84%
 
 Nearby dots are not always closely related. Use Compare to check.
 ```
@@ -174,7 +174,8 @@ Nearby dots are not always closely related. Use Compare to check.
 
 Warnings go to admins and the uploader, without naming another dog to the uploader:
 the file nearly matches one already stored for a different dog, or the DNA's sex differs from
-the registry's. They do not block the upload. **[call]**
+the registry's. They do not block the upload. Admins find them in the dog's edit history, which
+records only the kind of warning. **[call]**
 
 The browser's reading is not trusted permanently: the build script has an optional
 `--originals <folder>` step that re-reads original files the administrator has downloaded and
@@ -247,6 +248,10 @@ is opened, and hourly. Each run looks for listed pairs that have no up-to-date c
 changed anywhere in the app is picked up without extra code in each place that can change it. It
 covers the dog's listed parents and its listed offspring. If both parents have DNA on file, it
 also checks them together, which separates right from wrong more widely.
+
+For someone who may not see all dogs, opening a tab or uploading checks the parents of approved
+dogs only. Otherwise, listing any dog as a parent of a new one and timing the page would tell
+whether that dog has DNA on file.
 
 **What happens on a mismatch:**
 

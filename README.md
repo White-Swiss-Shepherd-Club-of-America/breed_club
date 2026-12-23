@@ -15,7 +15,7 @@ Built for the [White Swiss Shepherd Club of America](https://whiteswissshepherd.
 | Auth | Clerk | Clerk |
 | Payments | Stripe | Stripe |
 
-**Monthly cost**: ~$0 on free tiers for clubs with < 200 members.
+**Monthly cost**: ~$0 on free tiers for clubs with < 200 members, except the genetics features (see [Genetic map](#genetic-map)).
 
 ## Features
 
@@ -323,10 +323,21 @@ npm run db:studio    # Open Drizzle Studio (DB browser)
 
 ## Genetic map
 
+**Cloudflare plan.** The genetics features need the Workers Paid plan (about $5 a month at the time of writing). The free plan allows 10 ms of CPU per request, and a DNA upload takes about 50 to 75 ms; parent checks can also exceed the limit. On the free plan uploads fail, and the app can only say the upload failed. The rest of the app is unaffected.
+
+A new club needs these before its first map:
+
+- Dogs approved, with their DNA uploaded on each dog's Genetics tab.
+- About 30 founders from varied lines, with few close relatives among them.
+- "View Genetics" granted on the Members page to anyone besides admins who
+  should see every dog's results.
+- Member level to open the map.
+
 The diversity map is built from a founding group of dogs whose DNA has been
 uploaded, written to one file, and loaded into the database. Both commands use
 `DATABASE_URL` and `CLUB_SLUG`, as `db:seed` does, and file paths are relative to
-where you run them.
+where you run them. `DATABASE_URL` must be the live database, the one the dogs'
+DNA was uploaded to.
 
 Maps use the core markers, those every chip in use shares, so dogs tested on
 different chips can all be founders. `build-map` first brings any dog's core
@@ -354,6 +365,15 @@ genotypes up to date.
      `<dog id>.tped` or `<dog id>.zip`, and stops if one differs from what the
      database holds.
    - A median error above 0.25 means positions on the map are not very stable.
+   - Founders must be approved dogs.
+   - "Axis N is flat" means the founders show no steady pattern in that
+     direction, so the map shows little or no difference between dogs there.
+     With few lines among the founders this is expected of the third axis.
+   - "Founder <id> is shown much nearer the center than its DNA puts it" means
+     the map cannot show this dog fairly. It usually has few or no relatives
+     among the founders, and more dogs of its line may help. If most founders
+     are named, there are more lines than three axes can separate. The ID is the
+     one in the founders file; it is not written to the map file.
 
 3. Load it. The map becomes the active one and every dog is placed on it, all in
    one transaction:
@@ -367,7 +387,9 @@ genotypes up to date.
 
 **Keep real data out of public repositories.** Never commit raw DNA files. A
 founders list holds dog names and IDs, and a map file built from real dogs is
-derived from their DNA: keep both in your deployment's private configuration.
+derived from their DNA: keep `map.json` and `founders.yaml` outside the public
+repository, in your deployment's private configuration. Both names are in
+`.gitignore`; keep them there.
 
 ## Deployment
 
