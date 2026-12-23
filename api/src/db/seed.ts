@@ -7,35 +7,19 @@
  * Usage: DATABASE_URL=... CLUB_SLUG=wssca npx tsx src/db/seed.ts
  */
 
-import postgres from "postgres";
-import { drizzle } from "drizzle-orm/postgres-js";
 import { eq, sql } from "drizzle-orm";
+import { createDb, type Database } from "./client.js";
+import { isEntryPoint } from "./entry-point.js";
 import { clubs, organizations, healthTestTypes, healthTestTypeOrgs, healthRatingConfigs, healthConditionTypes, type ResultSchema, type RatingThresholds } from "./schema.js";
 
-const DATABASE_URL = process.env.DATABASE_URL;
-const CLUB_SLUG = process.env.CLUB_SLUG;
-
-if (!DATABASE_URL) {
-  console.error("DATABASE_URL is required");
-  process.exit(1);
-}
-if (!CLUB_SLUG) {
-  console.error("CLUB_SLUG is required (the slug of the club to seed data into)");
-  process.exit(1);
-}
-
-const client = postgres(DATABASE_URL);
-const db = drizzle(client);
-
-async function seed() {
-  console.log(`Seeding reference data for club: ${CLUB_SLUG}\n`);
+export async function seedClub(db: Database, clubSlug: string) {
+  console.log(`Seeding reference data for club: ${clubSlug}\n`);
 
   // ─── Look up existing club ────────────────────────────────────────────
 
-  const club = await db.select().from(clubs).where(eq(clubs.slug, CLUB_SLUG!)).limit(1);
+  const club = await db.select().from(clubs).where(eq(clubs.slug, clubSlug)).limit(1);
   if (club.length === 0) {
-    console.error(`Club "${CLUB_SLUG}" not found. Create it first with the setup script.`);
-    process.exit(1);
+    throw new Error(`Club "${clubSlug}" not found. Create it first with the setup script.`);
   }
   const clubId = club[0]!.id;
   console.log(`Found club: ${club[0]!.name} (${clubId})`);
@@ -75,7 +59,8 @@ async function seed() {
   const insertedOrgs = await db
     .insert(organizations)
     .values(orgData.map((o) => ({ ...o, club_id: clubId })))
-    .onConflictDoNothing()
+    // Existing rows are left alone, so edits a club made to them survive.
+    .onConflictDoNothing({ target: [organizations.club_id, organizations.name] })
     .returning();
 
   // Build a name→id lookup from whatever is in the DB for this club
@@ -587,10 +572,24 @@ async function seed() {
   console.log(`Health condition types: ${conditionTypesInserted} created, ${conditionTypesSkipped} already existed`);
 
   console.log("Seed complete.");
-  await client.end();
 }
 
-seed().catch((err) => {
-  console.error("Seed failed:", err);
-  process.exit(1);
-});
+async function main() {
+  const { DATABASE_URL, CLUB_SLUG } = process.env;
+  if (!DATABASE_URL) throw new Error("DATABASE_URL is required");
+  if (!CLUB_SLUG) throw new Error("CLUB_SLUG is required (the slug of the club to seed data into)");
+
+  const { db, close } = await createDb(DATABASE_URL);
+  try {
+    await seedClub(db, CLUB_SLUG);
+  } finally {
+    await close();
+  }
+}
+
+if (isEntryPoint(import.meta.url)) {
+  main().catch((err) => {
+    console.error("Seed failed:", err);
+    process.exit(1);
+  });
+}

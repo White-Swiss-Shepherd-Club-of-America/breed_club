@@ -47,7 +47,7 @@ import {
   membershipApplications,
 } from "../db/schema.js";
 import { createMembershipTierSchema, updateMembershipTierSchema } from "@breed-club/shared";
-import { notFound, badRequest, forbidden } from "../lib/errors.js";
+import { notFound, badRequest, conflict, forbidden } from "../lib/errors.js";
 import { logDogAudit, logDogDeletion, logClearanceDeletion } from "../lib/audit.js";
 import { resolvePedigreeTree, findOrCreateHistoricalStub } from "../lib/pedigree.js";
 import { recomputeHealthRating, recomputeAllClubRatings } from "../lib/rating.js";
@@ -639,7 +639,10 @@ adminRoutes.post("/organizations", requirePermission("orgs:manage"), async (c) =
   const [org] = await db
     .insert(organizations)
     .values({ ...data, club_id: clubId })
+    .onConflictDoNothing({ target: [organizations.club_id, organizations.name] })
     .returning();
+
+  if (!org) throw conflict("An organization with this name already exists");
 
   return c.json({ organization: org }, 201);
 });
@@ -660,6 +663,13 @@ adminRoutes.patch("/organizations/:id", requirePermission("orgs:manage"), async 
   });
 
   if (!org) throw notFound("Organization");
+
+  if (data.name !== undefined && data.name !== org.name) {
+    const taken = await db.query.organizations.findFirst({
+      where: and(eq(organizations.club_id, clubId), eq(organizations.name, data.name)),
+    });
+    if (taken) throw conflict("An organization with this name already exists");
+  }
 
   await db.update(organizations).set(data as any).where(eq(organizations.id, id));
 

@@ -1,0 +1,366 @@
+/**
+ * Merges organizations that exist more than once under the same club and name.
+ * The seed script used to add a new copy of each on every run.
+ *
+ * One copy is kept, everything that refers to the others is moved to it, and the
+ * others are removed, all in one transaction. Without --apply it only reports.
+ *
+ * Back up the database (or make a database branch) before using --apply.
+ *
+ * Usage: DATABASE_URL=... npx tsx src/db/merge-duplicate-organizations.ts [--apply] [--keep <id>]...
+ *
+ *   --keep  Which copy to keep, where copies have different details.
+ */
+
+import { parseArgs } from "node:util";
+import { sql, type SQL } from "drizzle-orm";
+import type { PgDatabase } from "drizzle-orm/pg-core";
+import { drizzle, type PostgresJsQueryResultHKT } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import { isEntryPoint } from "./entry-point.js";
+
+type Db = Pick<PgDatabase<PostgresJsQueryResultHKT, Record<string, unknown>>, "execute">;
+type TransactionalDb = Db & { transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> };
+
+export interface MergeGroup {
+  clubId: string;
+  name: string;
+  keepId: string;
+  removeIds: string[];
+}
+
+export interface MergeReport {
+  /** Whether the changes were made. */
+  applied: boolean;
+  /** Organizations before merging. */
+  total: number;
+  groups: MergeGroup[];
+  /** Rows that refer to a copy being removed, by table or table.column. */
+  moved: Record<string, number>;
+  /** Test type links before and after; copies of one link become one. */
+  links: { before: number; after: number; differing: string[] };
+  /** Reasons the merge cannot be done as it stands. Nothing is changed if there are any. */
+  problems: string[];
+}
+
+/** Columns that are moved by a statement of their own. */
+const REFERENCES = [
+  "dog_registrations.organization_id",
+  "dog_health_clearances.organization_id",
+  "health_test_type_orgs.organization_id",
+];
+
+/** Details that must agree for one copy to stand in for the others. */
+const DETAILS = ["type", "country", "website_url", "description", "is_active", "sort_order"] as const;
+
+type OrgRow = { id: string; club_id: string; name: string } & Record<(typeof DETAILS)[number], unknown>;
+
+interface Column {
+  table: string;
+  column: string;
+  type: string;
+}
+
+const at = (c: Column) => sql`${sql.identifier(c.table)}.${sql.identifier(c.column)}`;
+
+async function countRows(tx: Db, from: SQL): Promise<number> {
+  const [row] = await tx.execute<{ n: number }>(sql`select count(*)::int as n from ${from}`);
+  return row.n;
+}
+
+/** Columns of the public schema's tables with one of these types. */
+async function columnsOfType(tx: Db, types: string[]): Promise<Column[]> {
+  const rows = await tx.execute<{ table: string; column: string; type: string }>(sql`
+    select c.table_name as "table", c.column_name as "column", c.udt_name as "type"
+    from information_schema.columns c
+    join information_schema.tables t using (table_schema, table_name)
+    where c.table_schema = 'public' and t.table_type = 'BASE TABLE'
+      and c.udt_name in ${types}
+    order by 1, 2`);
+  return [...rows];
+}
+
+/** Picks the copy to keep in each group: the one asked for, else the oldest. */
+async function planGroups(tx: Db, keep: string[]) {
+  const rows = await tx.execute<OrgRow>(sql`
+    select * from organizations
+    where (club_id, name) in (
+      select club_id, name from organizations group by club_id, name having count(*) > 1
+    )
+    order by club_id, name, created_at, id`);
+
+  const byName = new Map<string, OrgRow[]>();
+  for (const row of rows) {
+    const key = `${row.club_id} ${row.name}`;
+    byName.set(key, [...(byName.get(key) ?? []), row]);
+  }
+
+  const unused = new Set(keep);
+  const problems: string[] = [];
+  const groups = [...byName.values()].map((copies): MergeGroup => {
+    const [oldest] = copies;
+    const asked = copies.filter((c) => unused.delete(c.id));
+    if (asked.length > 1) throw new Error(`More than one copy of "${oldest.name}" to keep`);
+
+    const differing = DETAILS.filter((d) => copies.some((c) => c[d] !== oldest[d]));
+    if (differing.length > 0 && asked.length === 0) {
+      const copyLines = copies.map(
+        (c) => `\n    ${c.id}  ${differing.map((d) => `${d}: ${JSON.stringify(c[d])}`).join(", ")}`
+      );
+      problems.push(
+        `Copies of "${oldest.name}" differ in ${differing.join(", ")}. Choose one with --keep <id>:${copyLines.join("")}`
+      );
+    }
+
+    const keepId = (asked[0] ?? oldest).id;
+    return {
+      clubId: oldest.club_id,
+      name: oldest.name,
+      keepId,
+      removeIds: copies.map((c) => c.id).filter((id) => id !== keepId),
+    };
+  });
+  if (unused.size > 0) throw new Error(`Not a duplicated organization: ${[...unused].join(", ")}`);
+
+  groups.sort((a, b) => a.clubId.localeCompare(b.clubId) || a.name.localeCompare(b.name));
+  return { groups, problems };
+}
+
+/** Records that would become the same record, which only a person can sort out. */
+async function findCollisions(tx: Db): Promise<string[]> {
+  const checks = [
+    { table: "dog_registrations", same: ["dog_id"], what: "the same dog" },
+    {
+      table: "dog_registrations",
+      same: ["registration_number"],
+      what: "the same registration number for different dogs",
+      having: sql`and count(distinct r.dog_id) > 1`,
+    },
+    {
+      table: "dog_health_clearances",
+      same: ["dog_id", "health_test_type_id", "test_date", "is_preliminary"],
+      what: "the same dog, test and date",
+    },
+  ];
+
+  const problems: string[] = [];
+  for (const { table, same, what, having } of checks) {
+    const key = sql.join(same.map((c) => sql`r.${sql.identifier(c)}`), sql`, `);
+    const rows = await tx.execute<{ ids: string[] }>(sql`
+      select array_agg(r.id order by r.id) as ids
+      from ${sql.identifier(table)} r
+      left join org_merge m on m.old_id = r.organization_id
+      group by coalesce(m.keep_id, r.organization_id), ${key}
+      having count(*) > 1 ${having ?? sql``}`);
+    for (const { ids } of rows) {
+      problems.push(`${table} has ${what} under two copies. Correct or remove one of: ${ids.join(", ")}`);
+    }
+  }
+  return problems;
+}
+
+async function plan(tx: Db, keep: string[]) {
+  const { groups, problems } = await planGroups(tx, keep);
+
+  await tx.execute(sql`drop table if exists pg_temp.org_merge`);
+  await tx.execute(
+    sql`create temp table org_merge (old_id uuid primary key, keep_id uuid not null) on commit drop`
+  );
+  const pairs = groups.flatMap((g) => g.removeIds.map((id) => sql`(${id}::uuid, ${g.keepId}::uuid)`));
+  if (pairs.length > 0) await tx.execute(sql`insert into org_merge values ${sql.join(pairs, sql`, `)}`);
+
+  problems.push(...(await findCollisions(tx)));
+
+  const moved: Record<string, number> = {};
+  for (const table of ["dog_registrations", "dog_health_clearances"]) {
+    const n = await countRows(
+      tx,
+      sql`${sql.identifier(table)} where organization_id in (select old_id from org_merge)`
+    );
+    if (n > 0) moved[table] = n;
+  }
+
+  for (const column of await columnsOfType(tx, ["uuid"])) {
+    const name = `${column.table}.${column.column}`;
+    if (name === "organizations.id" || REFERENCES.includes(name)) continue;
+    const n = await countRows(
+      tx,
+      sql`${sql.identifier(column.table)} where ${at(column)} in (select old_id from org_merge)`
+    );
+    if (n > 0) problems.push(`${name} refers to organizations, and this script does not know how to move it`);
+  }
+
+  // Ids inside JSON and text: pending payments, for one, are replayed into records later.
+  const embedded: Column[] = [];
+  for (const column of await columnsOfType(tx, ["json", "jsonb", "text", "varchar"])) {
+    if (column.table === "health_statistics_cache") continue; // recomputed, not edited
+    const n = await countRows(
+      tx,
+      sql`${sql.identifier(column.table)} where exists (
+        select 1 from org_merge m where position(m.old_id::text in ${at(column)}::text) > 0)`
+    );
+    if (n === 0) continue;
+    moved[`${column.table}.${column.column}`] = n;
+    embedded.push(column);
+  }
+
+  const [links] = await tx.execute<{ before: number; after: number }>(sql`
+    select count(*)::int as before,
+      count(distinct (l.health_test_type_id, coalesce(m.keep_id, l.organization_id)))::int as after
+    from health_test_type_orgs l left join org_merge m on m.old_id = l.organization_id`);
+  const differing = await tx.execute<{ link: string }>(sql`
+    select t.short_name || ' / ' || o.name as link
+    from health_test_type_orgs l
+    left join org_merge m on m.old_id = l.organization_id
+    join health_test_types t on t.id = l.health_test_type_id
+    join organizations o on o.id = coalesce(m.keep_id, l.organization_id)
+    group by t.id, o.id
+    having count(distinct (l.result_schema, l.confidence, l.thresholds)) > 1
+    order by 1`);
+
+  const report: MergeReport = {
+    applied: false,
+    total: await countRows(tx, sql`organizations`),
+    groups,
+    moved,
+    links: { ...links, differing: differing.map((d) => d.link) },
+    problems,
+  };
+  return { report, embedded };
+}
+
+async function merge(tx: Db, embedded: Column[]) {
+  // The newest copy's settings win: each deploy linked the copies it had just added.
+  await tx.execute(sql`
+    insert into health_test_type_orgs as kept
+      (health_test_type_id, organization_id, result_schema, confidence, thresholds)
+    select distinct on (l.health_test_type_id, k.keep_id)
+      l.health_test_type_id, k.keep_id, l.result_schema, l.confidence, l.thresholds
+    from health_test_type_orgs l
+    join (
+      select old_id as id, keep_id from org_merge
+      union select keep_id, keep_id from org_merge
+    ) k on k.id = l.organization_id
+    join organizations o on o.id = l.organization_id
+    order by l.health_test_type_id, k.keep_id, o.created_at desc, o.id
+    on conflict (health_test_type_id, organization_id) do update set
+      result_schema = excluded.result_schema,
+      confidence = excluded.confidence,
+      thresholds = excluded.thresholds`);
+  await tx.execute(
+    sql`delete from health_test_type_orgs where organization_id in (select old_id from org_merge)`
+  );
+
+  for (const table of ["dog_registrations", "dog_health_clearances"]) {
+    await tx.execute(sql`
+      update ${sql.identifier(table)} r set organization_id = m.keep_id
+      from org_merge m where m.old_id = r.organization_id`);
+  }
+
+  for (const column of embedded) {
+    const table = sql.identifier(column.table);
+    const found = await tx.execute<{ old_id: string; keep_id: string }>(sql`
+      select distinct m.old_id, m.keep_id from org_merge m
+      join ${table} on position(m.old_id::text in ${at(column)}::text) > 0`);
+    for (const { old_id, keep_id } of found) {
+      await tx.execute(sql`
+        update ${table}
+        set ${sql.identifier(column.column)} =
+          replace(${at(column)}::text, ${old_id}, ${keep_id})::${sql.raw(column.type)}
+        where position(${old_id} in ${at(column)}::text) > 0`);
+    }
+  }
+
+  // It lists each copy separately. The next visit to the statistics page recomputes it.
+  await tx.execute(sql`
+    delete from health_statistics_cache c
+    where exists (select 1 from org_merge m where position(m.old_id::text in c.data::text) > 0)`);
+
+  await tx.execute(sql`delete from organizations where id in (select old_id from org_merge)`);
+}
+
+/** Blocks writes, not reads, so nothing starts using a copy while it is being removed. */
+async function lockTables(tx: Db) {
+  const tables = await tx.execute<{ name: string }>(sql`
+    select table_name as name from information_schema.tables
+    where table_schema = 'public' and table_type = 'BASE TABLE' order by 1`);
+  await tx.execute(sql`set local lock_timeout = '10s'`);
+  const names = sql.join(tables.map((t) => sql.identifier(t.name)), sql`, `);
+  await tx.execute(sql`lock table ${names} in share row exclusive mode`);
+}
+
+const recordCounts = async (tx: Db) =>
+  JSON.stringify([
+    await countRows(tx, sql`dog_registrations`),
+    await countRows(tx, sql`dog_health_clearances`),
+  ]);
+
+export async function mergeDuplicateOrganizations(
+  db: TransactionalDb,
+  { apply, keep = [] }: { apply: boolean; keep?: string[] }
+): Promise<MergeReport> {
+  return db.transaction(async (tx) => {
+    if (apply) await lockTables(tx);
+    const { report, embedded } = await plan(tx, keep);
+    if (!apply || report.problems.length > 0 || report.groups.length === 0) return report;
+
+    const recordsBefore = await recordCounts(tx);
+    await merge(tx, embedded);
+
+    const linksAfter = await countRows(tx, sql`health_test_type_orgs`);
+    if ((await recordCounts(tx)) !== recordsBefore || linksAfter !== report.links.after) {
+      throw new Error("The number of records or links is not what was expected. Nothing was changed.");
+    }
+    return { ...report, applied: true };
+  });
+}
+
+function describeReport(report: MergeReport): string {
+  if (report.groups.length === 0) return `Organizations: ${report.total}\nNothing to merge.`;
+  const removed = report.groups.reduce((n, g) => n + g.removeIds.length, 0);
+  const lines = [
+    `Organizations: ${report.total}, of which ${removed} are extra copies of ${report.groups.length}`,
+    ...report.groups.map((g) => `  ${g.name}: keep ${g.keepId}, remove ${g.removeIds.length}`),
+    "Rows moved to the kept copy:",
+    ...Object.entries(report.moved).map(([where, n]) => `  ${where}: ${n}`),
+    `Test type links: ${report.links.before} become ${report.links.after}`,
+  ];
+  if (report.links.differing.length > 0) {
+    lines.push(
+      "Links whose copies have different scoring settings (the newest copy's are kept):",
+      ...report.links.differing.map((link) => `  ${link}`)
+    );
+  }
+  if (report.problems.length > 0) {
+    lines.push("Cannot merge until these are resolved:", ...report.problems.map((p) => `  - ${p}`));
+  }
+  lines.push(report.applied ? "Merged." : "Nothing was changed.");
+  return lines.join("\n");
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: { apply: { type: "boolean", default: false }, keep: { type: "string", multiple: true } },
+  });
+  const { DATABASE_URL } = process.env;
+  if (!DATABASE_URL) throw new Error("DATABASE_URL is required");
+
+  const { host, pathname } = new URL(DATABASE_URL);
+  console.log(`Database: ${host}${pathname}${values.apply ? "" : " (dry run)"}`);
+
+  const client = postgres(DATABASE_URL, { max: 1, onnotice: () => {} });
+  try {
+    const report = await mergeDuplicateOrganizations(drizzle(client), values);
+    console.log(describeReport(report));
+    if (report.problems.length > 0) process.exitCode = 1;
+  } finally {
+    await client.end();
+  }
+}
+
+if (isEntryPoint(import.meta.url)) {
+  main().catch((err) => {
+    console.error("Merge failed:", (err as Error).message);
+    process.exit(1);
+  });
+}

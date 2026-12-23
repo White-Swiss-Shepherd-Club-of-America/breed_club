@@ -29,7 +29,7 @@ export type TestTx = PgTransaction<
   ExtractTablesWithRelations<TestSchema>
 >;
 
-function createTestDb(connectionString: string): TestDb {
+export function createTestDb(connectionString: string): TestDb {
   const client = postgres(connectionString, {
     max: 1,
     idle_timeout: 5,
@@ -67,8 +67,10 @@ class RollbackSentinel extends Error {
  * leaves no rows behind. Only the sentinel is swallowed — a genuine failure
  * inside `fn` still propagates (after rolling back).
  */
-export async function withRollback<T>(fn: (tx: TestTx) => Promise<T>): Promise<T> {
-  const db = getTestDb();
+export async function withRollback<T>(
+  fn: (tx: TestTx) => Promise<T>,
+  db: TestDb = getTestDb()
+): Promise<T> {
   let result: T;
   let settled = false;
   try {
