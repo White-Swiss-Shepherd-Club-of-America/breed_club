@@ -47,7 +47,7 @@ import {
   membershipApplications,
 } from "../db/schema.js";
 import { createMembershipTierSchema, updateMembershipTierSchema } from "@breed-club/shared";
-import { notFound, badRequest, forbidden } from "../lib/errors.js";
+import { notFound, badRequest, conflict, forbidden } from "../lib/errors.js";
 import { logDogAudit, logDogDeletion, logClearanceDeletion } from "../lib/audit.js";
 import { resolvePedigreeTree, findOrCreateHistoricalStub } from "../lib/pedigree.js";
 import { recomputeHealthRating, recomputeAllClubRatings } from "../lib/rating.js";
@@ -639,7 +639,10 @@ adminRoutes.post("/organizations", requirePermission("orgs:manage"), async (c) =
   const [org] = await db
     .insert(organizations)
     .values({ ...data, club_id: clubId })
+    .onConflictDoNothing({ target: [organizations.club_id, organizations.name] })
     .returning();
+
+  if (!org) throw conflict("An organization with this name already exists");
 
   return c.json({ organization: org }, 201);
 });
@@ -660,6 +663,13 @@ adminRoutes.patch("/organizations/:id", requirePermission("orgs:manage"), async 
   });
 
   if (!org) throw notFound("Organization");
+
+  if (data.name !== undefined && data.name !== org.name) {
+    const taken = await db.query.organizations.findFirst({
+      where: and(eq(organizations.club_id, clubId), eq(organizations.name, data.name)),
+    });
+    if (taken) throw conflict("An organization with this name already exists");
+  }
 
   await db.update(organizations).set(data as any).where(eq(organizations.id, id));
 
@@ -704,13 +714,14 @@ adminRoutes.get("/health-test-types", requireLevel(100), async (c) => {
     orderBy: (tt, { asc }) => [asc(tt.sort_order)],
   });
 
-  // Reshape: flatten orgLinks into grading_orgs array with result_schema + confidence
+  // Reshape: flatten orgLinks into grading_orgs array with their scores
   const result = data.map((tt) => ({
     ...tt,
     grading_orgs: tt.orgLinks.map((link) => ({
       ...link.organization,
       result_schema: link.result_schema,
       confidence: link.confidence,
+      thresholds: link.thresholds,
     })),
     orgLinks: undefined,
   }));
@@ -742,6 +753,7 @@ adminRoutes.post("/health-test-types", requirePermission("test_types:manage"), a
           organization_id: org.organization_id,
           result_schema: org.result_schema ?? null,
           confidence: org.confidence ?? null,
+          thresholds: org.thresholds ?? null,
         }))
       );
     } else if (grading_org_ids && grading_org_ids.length > 0) {
@@ -756,6 +768,40 @@ adminRoutes.post("/health-test-types", requirePermission("test_types:manage"), a
 
   return c.json({ health_test_type: testType }, 201);
 });
+
+/**
+ * Makes `gradingOrgs` the test's only grading organizations. A setting that is
+ * left out keeps its saved value; null clears it.
+ */
+async function replaceGradingOrgs(
+  db: Database,
+  testTypeId: string,
+  gradingOrgs: Array<
+    Pick<typeof healthTestTypeOrgs.$inferInsert, "organization_id" | "result_schema" | "confidence" | "thresholds">
+  >
+) {
+  await db.transaction(async (tx) => {
+    const removed = await tx
+      .delete(healthTestTypeOrgs)
+      .where(eq(healthTestTypeOrgs.health_test_type_id, testTypeId))
+      .returning();
+    if (gradingOrgs.length === 0) return;
+
+    const saved = new Map(removed.map((link) => [link.organization_id, link]));
+    await tx.insert(healthTestTypeOrgs).values(
+      gradingOrgs.map(({ organization_id, result_schema, confidence, thresholds }) => {
+        const before = saved.get(organization_id);
+        return {
+          health_test_type_id: testTypeId,
+          organization_id,
+          result_schema: result_schema === undefined ? before?.result_schema : result_schema,
+          confidence: confidence === undefined ? before?.confidence : confidence,
+          thresholds: thresholds === undefined ? before?.thresholds : thresholds,
+        };
+      })
+    );
+  });
+}
 
 /**
  * PATCH /health-test-types/:id — update a health test type.
@@ -779,29 +825,8 @@ adminRoutes.patch("/health-test-types/:id", requirePermission("test_types:manage
   }
 
   // Update org links if provided (prefer grading_orgs with schemas over legacy grading_org_ids)
-  if (grading_orgs !== undefined) {
-    await db.delete(healthTestTypeOrgs).where(eq(healthTestTypeOrgs.health_test_type_id, id));
-    if (grading_orgs && grading_orgs.length > 0) {
-      await db.insert(healthTestTypeOrgs).values(
-        grading_orgs.map((org) => ({
-          health_test_type_id: id,
-          organization_id: org.organization_id,
-          result_schema: org.result_schema ?? null,
-          confidence: org.confidence ?? null,
-        }))
-      );
-    }
-  } else if (grading_org_ids !== undefined) {
-    await db.delete(healthTestTypeOrgs).where(eq(healthTestTypeOrgs.health_test_type_id, id));
-    if (grading_org_ids && grading_org_ids.length > 0) {
-      await db.insert(healthTestTypeOrgs).values(
-        grading_org_ids.map((orgId) => ({
-          health_test_type_id: id,
-          organization_id: orgId,
-        }))
-      );
-    }
-  }
+  const gradingOrgs = grading_orgs ?? grading_org_ids?.map((organization_id) => ({ organization_id }));
+  if (gradingOrgs) await replaceGradingOrgs(db, id, gradingOrgs);
 
   const updated = await db.query.healthTestTypes.findFirst({
     where: eq(healthTestTypes.id, id),
@@ -816,6 +841,7 @@ adminRoutes.patch("/health-test-types/:id", requirePermission("test_types:manage
             ...l.organization,
             result_schema: l.result_schema,
             confidence: l.confidence,
+            thresholds: l.thresholds,
           })),
           orgLinks: undefined,
         }
