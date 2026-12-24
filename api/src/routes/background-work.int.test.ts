@@ -10,6 +10,7 @@ import {
   healthCertVersions,
   healthTestTypes,
   litterAds,
+  memberHealthStatsCache,
   members,
   organizations,
 } from "../db/schema.js";
@@ -114,6 +115,7 @@ describe.skipIf(!hasDb)("work after the response", () => {
   });
 
   afterAll(async () => {
+    await db.delete(memberHealthStatsCache).where(eq(memberHealthStatsCache.member_id, memberId));
     await db.delete(litterAds).where(eq(litterAds.club_id, clubId));
     await db.delete(dogs).where(eq(dogs.club_id, clubId));
     await db.delete(healthCertVersions).where(eq(healthCertVersions.club_id, clubId));
@@ -184,6 +186,28 @@ describe.skipIf(!hasDb)("work after the response", () => {
     for (const { dogId } of all) expect(await rating(dogId)).toMatchObject({ cert_version_name: "After" });
     expect(logged).not.toHaveBeenCalled();
     expect(await openConnections()).toBe(0);
+  });
+
+  it("recomputes a member's own statistics once the saved ones are an hour old", async () => {
+    const ownDogs = async () => {
+      const { res, settled } = await send("GET", "/api/health/my-stats");
+      const { own_dogs } = (await res.json()) as { own_dogs: { total: number } };
+      await settled();
+      return own_dogs.total;
+    };
+    const [{ contact_id }] = await db.select().from(members).where(eq(members.id, memberId));
+    expect(await ownDogs()).toBe(0);
+    await db
+      .insert(dogs)
+      .values({ club_id: clubId, registered_name: "Own Dog", owner_id: contact_id, status: "approved" });
+
+    expect(await ownDogs()).toBe(0);
+
+    await db
+      .update(memberHealthStatsCache)
+      .set({ computed_at: new Date(Date.now() - 61 * 60_000) })
+      .where(eq(memberHealthStatsCache.member_id, memberId));
+    expect(await ownDogs()).toBe(1);
   });
 
   it("counts views and clicks of an ad", async () => {
