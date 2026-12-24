@@ -2,7 +2,7 @@ import { createMiddleware } from "hono/factory";
 import { eq } from "drizzle-orm";
 import type { Env } from "../lib/types.js";
 import { createDb, type Database } from "../db/client.js";
-import { scheduleBackground } from "../lib/background.js";
+import { closeAfterBackground } from "../lib/background.js";
 import { clubs } from "../db/schema.js";
 
 type ClubVariables = {
@@ -61,7 +61,7 @@ export const clubContext = createMiddleware<{
     return await next();
   } finally {
     // The neon WebSocket pool owns a live socket that must not outlive the
-    // request. `await next()` above guarantees downstream handlers are done.
-    scheduleBackground(c, close(), "db close");
+    // request. Handlers are done here, but work they scheduled may still use it.
+    closeAfterBackground(c, close, "db close");
   }
 });
