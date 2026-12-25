@@ -4,6 +4,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { Outlet, Link, useLocation } from "react-router-dom";
+import { PERMISSIONS } from "@breed-club/shared";
 import { SignedIn, SignedOut, UserButton, SignInButton } from "@clerk/clerk-react";
 import { useCurrentMember } from "@/hooks/useCurrentMember";
 import { useClub } from "@/hooks/useClub";
@@ -24,6 +25,7 @@ import {
   Vote,
   List,
   Megaphone,
+  Dna,
 } from "lucide-react";
 
 export function Layout() {
@@ -55,6 +57,9 @@ export function Layout() {
   const canApproveClearances = isAdmin || member?.can_approve_clearances;
   const canManageRegistry = isAdmin || member?.can_manage_registry;
   const canApproveAds = isAdmin || member?.can_approve_ads;
+  const canViewGenetics =
+    isAdmin ||
+    (!!member?.can_view_genetics && tierLevel >= PERMISSIONS["genetics:view_all"].minLevel);
 
   const isMemberOrHigher = member && tierLevel >= 20;
 
@@ -63,6 +68,7 @@ export function Layout() {
     { to: "/registry", label: "Dog Registry", icon: PawPrint, show: !!isMemberOrHigher },
     { to: "/health/clearances", label: "My Health Clearances", icon: HeartPulse, show: !!member },
     { to: "/health-stats", label: "Health Statistics", icon: BarChart3, show: !!isMemberOrHigher },
+    { to: "/genetic-map", label: "Genetic Map", icon: Dna, show: !!isMemberOrHigher },
     { to: "/directory", label: "Breeder Directory", icon: Users, show: true },
     { to: "/voting", label: "Voting", icon: Vote, show: !!isMemberOrHigher },
     { to: "/apply", label: "Apply for Membership", icon: UserPlus, show: !!member && tierLevel <= 1 },
@@ -74,6 +80,7 @@ export function Layout() {
     { to: "/admin/approvals", label: "Approvals", icon: ClipboardCheck, show: canApproveClearances || canApproveMembers },
     { to: "/admin/litters", label: "Litters", icon: List, show: canApproveClearances },
     { to: "/admin/ads", label: "Ad Approvals", icon: Megaphone, show: canApproveAds },
+    { to: "/admin/parentage", label: "Parent Checks", icon: Dna, show: canViewGenetics },
     { to: "/admin/health-tests", label: "Health", icon: HeartPulse, show: isAdmin },
     { to: "/admin/organizations", label: "Organizations", icon: Building2, show: isAdmin },
     { to: "/admin/elections", label: "Elections", icon: Vote, show: isAdmin },
@@ -213,7 +220,7 @@ export function Layout() {
                 </>
               )}
 
-              {(isAdmin || canApproveMembers || canApproveClearances || canManageRegistry || canApproveAds) && (
+              {(isAdmin || canApproveMembers || canApproveClearances || canManageRegistry || canApproveAds || canViewGenetics) && (
                 <>
                   <div className="border-t border-gray-200 my-3" />
                   <p className="px-3 text-xs font-semibold text-gray-400 uppercase tracking-wider">

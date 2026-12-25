@@ -116,3 +116,34 @@ export async function logClearanceDeletion(
     ],
   });
 }
+
+export type DnaAction =
+  | "dna_upload"
+  | "dna_replace"
+  | "dna_download"
+  | "dna_delete"
+  | "dna_consent"
+  | "dna_warning";
+
+/**
+ * Log something done with a dog's DNA; never genotypes. These entries show that
+ * a dog has DNA, so the audit log route hides them from those who may not know.
+ */
+export async function logDnaEvent(
+  db: Database,
+  opts: {
+    clubId: string;
+    dogId: string;
+    memberId: string;
+    action: DnaAction;
+    changes?: AuditChange[];
+  }
+) {
+  await db.insert(dogAuditLogs).values({
+    club_id: opts.clubId,
+    dog_id: opts.dogId,
+    member_id: opts.memberId,
+    action: opts.action,
+    changes: opts.changes ?? [],
+  });
+}

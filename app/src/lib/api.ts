@@ -92,6 +92,34 @@ class ApiClient {
     return this.request<T>(path, { ...options, method: "DELETE" });
   }
 
+  /** POST a multipart form. */
+  async postForm<T>(path: string, form: FormData, options?: { token?: string | null }): Promise<T> {
+    const response = await this.send(path, options?.token, { method: "POST", body: form });
+    return response.json();
+  }
+
+  /** GET a file that needs the caller's token, which a plain link cannot send. */
+  async getBlob(path: string, options?: { token?: string | null }): Promise<Blob> {
+    const response = await this.send(path, options?.token);
+    return response.blob();
+  }
+
+  private async send(path: string, token: string | null | undefined, init?: RequestInit) {
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      ...init,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+
+    if (!response.ok) {
+      const responseData = await response.json().catch(() => ({
+        error: { code: "UNKNOWN", message: response.statusText },
+      }));
+      throw new ApiRequestError(response.status, responseData.error || responseData);
+    }
+
+    return response;
+  }
+
   async upload<T>(path: string, file: File, options?: { token?: string | null }): Promise<T> {
     const formData = new FormData();
     formData.append("file", file);

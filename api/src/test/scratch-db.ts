@@ -17,10 +17,11 @@ export interface ScratchDb {
 }
 
 /**
- * A database of its own on the test server, migrated only as far as the
- * migration before `stopBefore`, so a test can hold data a later one forbids.
+ * A database of its own on the test server. With `stopBefore` it is migrated only
+ * as far as the migration before that one, so a test can hold data it forbids.
+ * Such a database lacks what later migrations add, and so what fixtures may insert.
  */
-export async function createScratchDb(stopBefore: string): Promise<ScratchDb> {
+export async function createScratchDb(stopBefore?: string): Promise<ScratchDb> {
   const name = `scratch_${randomUUID().replaceAll("-", "")}`;
   const admin = postgres(TEST_DATABASE_URL, { max: 1 });
   await admin.unsafe(`create database ${name}`);
@@ -34,10 +35,12 @@ export async function createScratchDb(stopBefore: string): Promise<ScratchDb> {
     cpSync(MIGRATIONS, partial, { recursive: true });
     const journalPath = join(partial, "meta", "_journal.json");
     const journal = JSON.parse(readFileSync(journalPath, "utf8"));
-    const end = journal.entries.findIndex((e: { tag: string }) => e.tag === stopBefore);
-    if (end === -1) throw new Error(`No migration named ${stopBefore}`);
-    journal.entries = journal.entries.slice(0, end);
-    writeFileSync(journalPath, JSON.stringify(journal));
+    if (stopBefore) {
+      const end = journal.entries.findIndex((e: { tag: string }) => e.tag === stopBefore);
+      if (end === -1) throw new Error(`No migration named ${stopBefore}`);
+      journal.entries = journal.entries.slice(0, end);
+      writeFileSync(journalPath, JSON.stringify(journal));
+    }
     await migrate(db, { migrationsFolder: partial });
   } finally {
     rmSync(partial, { recursive: true, force: true });
@@ -52,4 +55,11 @@ export async function createScratchDb(stopBefore: string): Promise<ScratchDb> {
       await admin.end({ timeout: 5 });
     },
   };
+}
+
+/** A fully migrated database in which organizations may still exist more than once. */
+export async function createDbWithDuplicatesAllowed(): Promise<ScratchDb> {
+  const scratch = await createScratchDb();
+  await scratch.db.$client`drop index idx_organizations_club_name`;
+  return scratch;
 }

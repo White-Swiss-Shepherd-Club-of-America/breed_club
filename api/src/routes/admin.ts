@@ -48,7 +48,10 @@ import {
 } from "../db/schema.js";
 import { createMembershipTierSchema, updateMembershipTierSchema } from "@breed-club/shared";
 import { notFound, badRequest, conflict, forbidden } from "../lib/errors.js";
-import { logDogAudit, logDogDeletion, logClearanceDeletion } from "../lib/audit.js";
+import { logDnaEvent, logDogAudit, logDogDeletion, logClearanceDeletion } from "../lib/audit.js";
+import { assertMayAssignOwner } from "../lib/genetics/ownership-change.js";
+import { canViewDogGenetics } from "../lib/genetics/access.js";
+import { deleteDogDna } from "../lib/genetics/store.js";
 import { resolvePedigreeTree, findOrCreateHistoricalStub } from "../lib/pedigree.js";
 import { recomputeHealthRating, recomputeAllClubRatings } from "../lib/rating.js";
 import { refreshHealthStatisticsCache } from "../lib/compute-health-stats.js";
@@ -447,7 +450,18 @@ adminRoutes.delete("/dogs/:id", requireLevel(100), async (c) => {
     throw notFound("Dog");
   }
 
-  await db.transaction(async (tx) => {
+  await deleteDogDna(c.env, db, dog.id, async (tx, _current, hadDna) => {
+    if (hadDna) {
+      // Its dog_id is cleared with the dog, so the id is kept in the changes.
+      await logDnaEvent(tx, {
+        clubId,
+        dogId: dog.id,
+        memberId: auth.member!.id,
+        action: "dna_delete",
+        changes: [{ field: "dog_id", old: dog.id, new: null }],
+      });
+    }
+
     // Nullify litter references
     await tx.update(litters).set({ sire_id: null }).where(eq(litters.sire_id, id));
     await tx.update(litters).set({ dam_id: null }).where(eq(litters.dam_id, id));
@@ -539,10 +553,13 @@ adminRoutes.patch("/dogs/:id", requirePermission("dogs:edit"), async (c) => {
     throw notFound("Dog");
   }
 
-  await db
-    .update(dogs)
-    .set({ ...updateFields, updated_at: new Date() })
-    .where(eq(dogs.id, id));
+  await db.transaction(async (tx) => {
+    await assertMayAssignOwner(tx, auth, existing.id, dogData.owner_id);
+    await tx
+      .update(dogs)
+      .set({ ...updateFields, updated_at: new Date() })
+      .where(eq(dogs.id, id));
+  });
 
   const updated = await db.query.dogs.findFirst({
     where: eq(dogs.id, id),
@@ -577,7 +594,7 @@ adminRoutes.get("/dogs/:id/audit-log", requirePermission("dogs:edit"), async (c)
 
   const dog = await db.query.dogs.findFirst({
     where: and(eq(dogs.id, id), eq(dogs.club_id, clubId)),
-    columns: { id: true },
+    columns: { id: true, owner_id: true },
   });
 
   if (!dog) {
@@ -596,7 +613,11 @@ adminRoutes.get("/dogs/:id/audit-log", requirePermission("dogs:edit"), async (c)
     },
   });
 
-  const data = logs.map((log) => ({
+  // DNA entries would show that a dog has DNA, which dogs:edit does not allow.
+  const showDna = canViewDogGenetics(c.get("auth")!, dog);
+  const visible = logs.filter((log) => showDna || !log.action.startsWith("dna_"));
+
+  const data = visible.map((log) => ({
     id: log.id,
     dog_id: log.dog_id,
     member_id: log.member_id,
@@ -1382,25 +1403,33 @@ adminRoutes.post("/transfers/:id/approve", requirePermission("dogs:approve"), as
     throw badRequest("Transfer is not pending");
   }
 
-  // Update transfer status
-  const [updated] = await db
-    .update(dogOwnershipTransfers)
-    .set({
-      status: "approved",
-      approved_by: auth.member.id,
-      approved_at: new Date(),
-    })
-    .where(eq(dogOwnershipTransfers.id, id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    // The dog first, then the transfer: deleting a dog takes them in that order.
+    await tx.select({ id: dogs.id }).from(dogs).where(eq(dogs.id, transfer.dog_id)).for("update");
+    await assertMayAssignOwner(tx, auth, transfer.dog_id, transfer.to_owner_id);
 
-  // Update dog owner
-  await db
-    .update(dogs)
-    .set({
-      owner_id: transfer.to_owner_id,
-      updated_at: new Date(),
-    })
-    .where(eq(dogs.id, transfer.dog_id));
+    // Update transfer status
+    const [approved] = await tx
+      .update(dogOwnershipTransfers)
+      .set({
+        status: "approved",
+        approved_by: auth.member!.id,
+        approved_at: new Date(),
+      })
+      .where(eq(dogOwnershipTransfers.id, id))
+      .returning();
+
+    // Update dog owner
+    await tx
+      .update(dogs)
+      .set({
+        owner_id: transfer.to_owner_id,
+        updated_at: new Date(),
+      })
+      .where(eq(dogs.id, transfer.dog_id));
+
+    return approved;
+  });
 
   return c.json({ transfer: updated });
 });
