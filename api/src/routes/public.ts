@@ -28,6 +28,7 @@ import {
 } from "../db/schema.js";
 import { publicApplicationSchema } from "@breed-club/shared/validation.js";
 import { conflict, badRequest, notFound, forbidden } from "../lib/errors.js";
+import { scheduleBackground } from "../lib/background.js";
 import { verifyRecaptcha } from "../lib/recaptcha.js";
 import { validateFormData } from "../lib/form-data.js";
 
@@ -483,7 +484,8 @@ publicRoutes.get("/ads", async (c) => {
   if (data.length > 0) {
     const adIds = data.map((a) => a.id);
     // Batch-insert one impression event per ad returned
-    c.executionCtx?.waitUntil(
+    scheduleBackground(
+      c,
       db.insert(litterAdEvents).values(
         adIds.map((adId) => ({
           ad_id: adId,
@@ -500,7 +502,8 @@ publicRoutes.get("/ads", async (c) => {
               .where(eq(litterAds.id, adId))
           )
         )
-      )
+      ),
+      "count ad impressions"
     );
   }
 
@@ -547,7 +550,8 @@ publicRoutes.post("/ads/:id/click", async (c) => {
 
   // Record click (fire and forget)
   const referer = c.req.header("Referer") ?? null;
-  c.executionCtx?.waitUntil(
+  scheduleBackground(
+    c,
     db.insert(litterAdEvents).values({
       ad_id: adId,
       event_type: "click",
@@ -557,7 +561,8 @@ publicRoutes.post("/ads/:id/click", async (c) => {
         .update(litterAds)
         .set({ click_count: sql`${litterAds.click_count} + 1` })
         .where(eq(litterAds.id, adId))
-    )
+    ),
+    "count ad click"
   );
 
   return c.json({ destination });

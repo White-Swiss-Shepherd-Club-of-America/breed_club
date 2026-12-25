@@ -19,6 +19,7 @@ import { membershipApplications, membershipFormFields, members, contacts, member
 import { notFound, badRequest, conflict } from "../lib/errors.js";
 import { createApplicationSchema, paginationSchema } from "@breed-club/shared/validation.js";
 import { validateFormData } from "../lib/form-data.js";
+import { scheduleBackground } from "../lib/background.js";
 import { sendEmail, newApplicationEmail, invitationEmail } from "../lib/email.js";
 import { z } from "zod";
 
@@ -97,7 +98,8 @@ applicationRoutes.post("/", requireAuth, async (c) => {
   const appUrl = c.env.APP_URL;
   const adminUrl = `${appUrl}/admin/applications`;
 
-  c.executionCtx.waitUntil(
+  scheduleBackground(
+    c,
     db.query.members.findMany({
       where: and(
         eq(members.club_id, clubId),
@@ -125,7 +127,8 @@ applicationRoutes.post("/", requireAuth, async (c) => {
           c.env.EMAIL_FROM
         ).catch((err) => console.warn("Resend application notification error:", err))
       ));
-    }).catch((err) => console.warn("Failed to notify approvers:", err))
+    }),
+    "notify approvers"
   );
 
   return c.json({ application }, 201);

@@ -1,4 +1,4 @@
-import { eq, and, max, lte } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import { computeResultScores } from "./scoring.js";
 import type { Database } from "../db/client.js";
 import {
@@ -318,6 +318,18 @@ export function computeHealthRating(
 
 // ─── Database wrapper ────────────────────────────────────────────────────────
 
+/** What a club's ratings have in common, whichever dog is rated. */
+interface ClubRules {
+  /** Active cert versions, latest first. */
+  certVersions: Array<typeof healthCertVersions.$inferSelect>;
+  /** Used where no cert version applies. */
+  config: RatingConfig;
+  testTypes: TestTypeInput[];
+  links: LinkInput[];
+}
+
+type DogClearance = RatingInputs["clearances"][number] & { test_date: string };
+
 /**
  * Determine which cert version applies to a dog based on:
  * - Deceased dogs: version active at date_of_death
@@ -325,44 +337,17 @@ export function computeHealthRating(
  * - No clearances + alive: version active today
  * Returns null if no cert versions exist (fall back to current club config).
  */
-async function determineCertVersion(
-  db: Database,
-  clubId: string,
+function determineCertVersion(
+  certVersions: ClubRules["certVersions"],
   dateOfDeath: string | null,
-  dogId: string
+  clearances: DogClearance[]
 ) {
-  // Determine the evaluation date
-  let evaluationDate: string;
-
-  if (dateOfDeath) {
-    // Deceased dog: cap at date of death
-    evaluationDate = dateOfDeath;
-  } else {
-    // Living dog: use most recent approved non-preliminary test_date
-    const [latestTest] = await db
-      .select({ latest: max(dogHealthClearances.test_date) })
-      .from(dogHealthClearances)
-      .where(
-        and(
-          eq(dogHealthClearances.dog_id, dogId),
-          eq(dogHealthClearances.status, "approved"),
-          eq(dogHealthClearances.is_preliminary, false)
-        )
-      );
-    evaluationDate = latestTest?.latest ?? new Date().toISOString().split("T")[0];
-  }
-
-  // Find the cert version with the latest effective_date <= evaluationDate
-  const version = await db.query.healthCertVersions.findFirst({
-    where: and(
-      eq(healthCertVersions.club_id, clubId),
-      eq(healthCertVersions.is_active, true),
-      lte(healthCertVersions.effective_date, evaluationDate)
-    ),
-    orderBy: (v, { desc }) => [desc(v.effective_date)],
-  });
-
-  return version ?? null;
+  const latestTest = clearances
+    .filter((c) => c.status === "approved")
+    .reduce<string | null>((latest, c) => (latest && latest > c.test_date ? latest : c.test_date), null);
+  // Dates are ISO strings, so they compare in date order.
+  const evaluationDate = dateOfDeath ?? latestTest ?? new Date().toISOString().split("T")[0];
+  return certVersions.find((v) => v.effective_date <= evaluationDate) ?? null;
 }
 
 type LinkInput = Pick<
@@ -379,47 +364,18 @@ export interface RatingInputs {
   certVersion: CertVersionInfo | null;
 }
 
-/**
- * Fetch what a dog's rating is computed from.
- * Uses cert version system if versions exist for the club.
- */
-export async function loadRatingInputs(db: Database, dogId: string): Promise<RatingInputs | null> {
-  // Get the dog's club_id and date_of_death
-  const dog = await db.query.dogs.findFirst({
-    where: eq(dogs.id, dogId),
-    columns: { club_id: true, date_of_death: true },
+async function loadClubRules(db: Database, clubId: string): Promise<ClubRules> {
+  const certVersions = await db.query.healthCertVersions.findMany({
+    where: and(eq(healthCertVersions.club_id, clubId), eq(healthCertVersions.is_active, true)),
+    orderBy: (v, { desc }) => [desc(v.effective_date)],
   });
-  if (!dog) return null;
 
-  // Determine applicable cert version
-  const certVersion = await determineCertVersion(
-    db,
-    dog.club_id,
-    dog.date_of_death,
-    dogId
-  );
-
-  // Build config: use cert version snapshot if available, else club config / defaults
-  let config: RatingConfig;
-  if (certVersion) {
-    config = {
-      category_weights: certVersion.category_weights,
-      critical_categories: new Set(certVersion.critical_categories),
-      score_thresholds: certVersion.score_thresholds,
-    };
-  } else {
-    const ratingConfig = await db.query.healthRatingConfigs.findFirst({
-      where: eq(healthRatingConfigs.club_id, dog.club_id),
-    });
-    config = {
-      category_weights: ratingConfig?.category_weights ?? DEFAULT_CATEGORY_WEIGHTS,
-      critical_categories: new Set(ratingConfig?.critical_categories ?? DEFAULT_CRITICAL_CATEGORIES),
-      score_thresholds: ratingConfig?.score_thresholds ?? DEFAULT_SCORE_THRESHOLDS,
-    };
-  }
+  const ratingConfig = await db.query.healthRatingConfigs.findFirst({
+    where: eq(healthRatingConfigs.club_id, clubId),
+  });
 
   // Fetch all active test types for this club
-  const allTestTypes = await db
+  const testTypes = await db
     .select({
       id: healthTestTypes.id,
       is_required: healthTestTypes.is_required,
@@ -427,47 +383,11 @@ export async function loadRatingInputs(db: Database, dogId: string): Promise<Rat
       category: healthTestTypes.category,
     })
     .from(healthTestTypes)
-    .where(and(eq(healthTestTypes.club_id, dog.club_id), eq(healthTestTypes.is_active, true)));
+    .where(and(eq(healthTestTypes.club_id, clubId), eq(healthTestTypes.is_active, true)));
 
-  // If cert version exists, scope test types to only those in the version's snapshot
-  const requiredIdSet = certVersion
-    ? new Set(certVersion.required_test_type_ids)
-    : null;
-
-  const testTypesForRating: TestTypeInput[] = (
-    requiredIdSet
-      ? allTestTypes.filter((tt) => requiredIdSet.has(tt.id))
-      : allTestTypes
-  ).map((tt) => ({
-    ...tt,
-    // All tests in the cert version are required by definition; otherwise use the test type's own flag
-    is_required: requiredIdSet ? true : tt.is_required,
-  }));
-
-  // Fetch all non-preliminary clearances for this dog (prelims never count toward health rating)
-  const allClearances = await db
-    .select({
-      health_test_type_id: dogHealthClearances.health_test_type_id,
-      organization_id: dogHealthClearances.organization_id,
-      result_score: dogHealthClearances.result_score,
-      result_score_left: dogHealthClearances.result_score_left,
-      result_score_right: dogHealthClearances.result_score_right,
-      result: dogHealthClearances.result,
-      result_data: dogHealthClearances.result_data,
-      status: dogHealthClearances.status,
-    })
-    .from(dogHealthClearances)
-    .where(
-      and(
-        eq(dogHealthClearances.dog_id, dogId),
-        eq(dogHealthClearances.is_preliminary, false)
-      )
-    );
-
-  // Fetch thresholds and result_schema for relevant test type + org combos
-  const testTypeIds = allTestTypes.map((tt) => tt.id);
-  const orgLinks =
-    testTypeIds.length > 0
+  // Fetch thresholds and result_schema for test type + org combos
+  const links =
+    testTypes.length > 0
       ? await db
           .select({
             health_test_type_id: healthTestTypeOrgs.health_test_type_id,
@@ -479,15 +399,69 @@ export async function loadRatingInputs(db: Database, dogId: string): Promise<Rat
       : [];
 
   return {
-    // When a cert version is active, only score clearances for tests in that version
-    clearances: requiredIdSet
-      ? allClearances.filter((c) => requiredIdSet.has(c.health_test_type_id))
-      : allClearances,
-    links: orgLinks,
-    testTypes: testTypesForRating,
-    config,
-    certVersion: certVersion ? { id: certVersion.id, name: certVersion.version_name } : null,
+    certVersions,
+    config: {
+      category_weights: ratingConfig?.category_weights ?? DEFAULT_CATEGORY_WEIGHTS,
+      critical_categories: new Set(ratingConfig?.critical_categories ?? DEFAULT_CRITICAL_CATEGORIES),
+      score_thresholds: ratingConfig?.score_thresholds ?? DEFAULT_SCORE_THRESHOLDS,
+    },
+    testTypes,
+    links,
   };
+}
+
+/** Columns of a clearance that count toward a rating. Preliminary ones never do. */
+const clearanceColumns = {
+  health_test_type_id: dogHealthClearances.health_test_type_id,
+  organization_id: dogHealthClearances.organization_id,
+  result_score: dogHealthClearances.result_score,
+  result_score_left: dogHealthClearances.result_score_left,
+  result_score_right: dogHealthClearances.result_score_right,
+  result: dogHealthClearances.result,
+  result_data: dogHealthClearances.result_data,
+  status: dogHealthClearances.status,
+  test_date: dogHealthClearances.test_date,
+};
+
+/**
+ * What one dog's rating is computed from. No database access.
+ * Uses cert version system if versions exist for the club.
+ */
+function ratingInputs(rules: ClubRules, dateOfDeath: string | null, clearances: DogClearance[]): RatingInputs {
+  const certVersion = determineCertVersion(rules.certVersions, dateOfDeath, clearances);
+  if (!certVersion) {
+    return { clearances, links: rules.links, testTypes: rules.testTypes, config: rules.config, certVersion: null };
+  }
+
+  // Only the tests in the version's snapshot count, and all of them are required.
+  const required = new Set(certVersion.required_test_type_ids);
+  return {
+    clearances: clearances.filter((c) => required.has(c.health_test_type_id)),
+    links: rules.links,
+    testTypes: rules.testTypes.filter((tt) => required.has(tt.id)).map((tt) => ({ ...tt, is_required: true })),
+    config: {
+      category_weights: certVersion.category_weights,
+      critical_categories: new Set(certVersion.critical_categories),
+      score_thresholds: certVersion.score_thresholds,
+    },
+    certVersion: { id: certVersion.id, name: certVersion.version_name },
+  };
+}
+
+/** Fetch what a dog's rating is computed from. */
+export async function loadRatingInputs(db: Database, dogId: string): Promise<RatingInputs | null> {
+  const dog = await db.query.dogs.findFirst({
+    where: eq(dogs.id, dogId),
+    columns: { club_id: true, date_of_death: true },
+  });
+  if (!dog) return null;
+
+  const clearances = await db
+    .select(clearanceColumns)
+    .from(dogHealthClearances)
+    .where(and(eq(dogHealthClearances.dog_id, dogId), eq(dogHealthClearances.is_preliminary, false)));
+
+  return ratingInputs(await loadClubRules(db, dog.club_id), dog.date_of_death, clearances);
 }
 
 /** Compute a rating from loaded inputs. No database access. */
@@ -540,19 +514,43 @@ export async function recomputeHealthRating(
 /**
  * Recompute health ratings for all dogs in a club.
  * Called when cert versions are created/updated/deleted so cached ratings stay current.
+ *
+ * Runs after the response, where Cloudflare allows 30 seconds, so the number of
+ * queries must not grow with the number of dogs.
  */
 export async function recomputeAllClubRatings(
   db: Database,
   clubId: string
 ): Promise<number> {
   const clubDogs = await db
-    .select({ id: dogs.id })
+    .select({ id: dogs.id, date_of_death: dogs.date_of_death })
     .from(dogs)
     .where(eq(dogs.club_id, clubId));
+  if (clubDogs.length === 0) return 0;
 
-  for (const dog of clubDogs) {
-    await recomputeHealthRating(db, dog.id);
+  const clearances = await db
+    .select({ dog_id: dogHealthClearances.dog_id, ...clearanceColumns })
+    .from(dogHealthClearances)
+    .innerJoin(dogs, eq(dogHealthClearances.dog_id, dogs.id))
+    .where(and(eq(dogs.club_id, clubId), eq(dogHealthClearances.is_preliminary, false)));
+  const byDog = new Map<string, DogClearance[]>();
+  for (const { dog_id, ...clearance } of clearances) {
+    const others = byDog.get(dog_id);
+    if (others) others.push(clearance);
+    else byDog.set(dog_id, [clearance]);
   }
+
+  const rules = await loadClubRules(db, clubId);
+  const rated = clubDogs.map((dog) => ({
+    id: dog.id,
+    rating: rateInputs(ratingInputs(rules, dog.date_of_death, byDog.get(dog.id) ?? [])),
+  }));
+
+  await db.execute(sql`
+    update ${dogs} set health_rating = rated.rating
+    from jsonb_to_recordset(${JSON.stringify(rated)}::text::jsonb) as rated(id uuid, rating jsonb)
+    where ${dogs.id} = rated.id
+  `);
 
   return clubDogs.length;
 }

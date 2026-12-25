@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { eq, and, desc, asc, sql, count, inArray } from "drizzle-orm";
+import { eq, and, desc, asc, gt, sql, count, inArray } from "drizzle-orm";
 import { z } from "zod";
 import type { Env, ApiContext } from "../lib/types.js";
 import { notFound, unauthorized, badRequest, conflict, forbidden } from "../lib/errors.js";
@@ -1101,10 +1101,14 @@ healthRoutes.get("/my-stats", async (c: ApiContext) => {
 
   const db = c.get("db");
 
+  // Nothing clears these when a dog or clearance changes, so they expire.
+  const anHourAgo = new Date(Date.now() - 60 * 60_000);
   const cached = await db
     .select()
     .from(memberHealthStatsCache)
-    .where(eq(memberHealthStatsCache.member_id, auth.memberId))
+    .where(
+      and(eq(memberHealthStatsCache.member_id, auth.memberId), gt(memberHealthStatsCache.computed_at, anHourAgo))
+    )
     .limit(1);
 
   if (cached.length > 0) {
