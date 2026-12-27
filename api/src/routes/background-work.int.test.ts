@@ -8,6 +8,7 @@ import {
   dogHealthClearances,
   dogs,
   healthCertVersions,
+  healthTestTypeOrgs,
   healthTestTypes,
   litterAds,
   memberHealthStatsCache,
@@ -186,6 +187,47 @@ describe.skipIf(!hasDb)("work after the response", () => {
     for (const { dogId } of all) expect(await rating(dogId)).toMatchObject({ cert_version_name: "After" });
     expect(logged).not.toHaveBeenCalled();
     expect(await openConnections()).toBe(0);
+  });
+
+  describe("when a health test changes", () => {
+    /** The rating of a dog with one clearance, after the given request. */
+    const ratingAfter = async (method: string, path: string, body?: object) => {
+      await db.delete(healthCertVersions).where(eq(healthCertVersions.club_id, clubId));
+      const { dogId } = await dogWithClearance("approved");
+      const { res, settled } = await send(method, `/api/admin/health-test-types${path}`, body);
+      await settled();
+      expect(res.ok).toBe(true);
+      expect(logged).not.toHaveBeenCalled();
+      expect(await openConnections()).toBe(0);
+      return rating(dogId);
+    };
+
+    it("saves every dog's rating with the new thresholds", async () => {
+      const thresholds = { auto_dq: 95, poor: 96, fair: 97, good: 98 };
+      expect(
+        await ratingAfter("PATCH", `/${testTypeId}`, {
+          grading_orgs: [{ organization_id: organizationId, thresholds }],
+        })
+      ).toMatchObject({ auto_dq: true });
+      await db.delete(healthTestTypeOrgs).where(eq(healthTestTypeOrgs.health_test_type_id, testTypeId));
+    });
+
+    it("saves every dog's rating when a required test is added", async () => {
+      expect(
+        await ratingAfter("POST", "", {
+          name: "Eyes",
+          short_name: "Eyes",
+          category: "vision",
+          result_options: ["Pass"],
+          is_required: true,
+        })
+      ).toMatchObject({ required_complete: false });
+    });
+
+    it("saves every dog's rating when a test is deactivated", async () => {
+      expect(await ratingAfter("DELETE", `/${testTypeId}`)).toMatchObject({ saturation: 0 });
+      await db.update(healthTestTypes).set({ is_active: true }).where(eq(healthTestTypes.id, testTypeId));
+    });
   });
 
   it("recomputes a member's own statistics once the saved ones are an hour old", async () => {
