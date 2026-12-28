@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { recomputeHealthRating } from "../lib/rating.js";
 import { withClub, withRollback, type TestTx } from "../test/db.js";
-import { createScratchDb, type ScratchDb } from "../test/scratch-db.js";
+import { createDbWithDuplicatesAllowed, type ScratchDb } from "../test/scratch-db.js";
 import { hasDb } from "../test/setup.js";
 import { describeReport, mergeDuplicateOrganizations } from "./merge-duplicate-organizations.js";
 import { dogHealthClearances, dogs, healthTestTypeOrgs, healthTestTypes, organizations } from "./schema.js";
@@ -91,7 +91,7 @@ describe.skipIf(!hasDb)("scores of links that are merged", () => {
   const rolledBack = (fn: (tx: TestTx) => Promise<void>) => withRollback(fn, scratch.db);
 
   beforeAll(async () => {
-    scratch = await createScratchDb("0032_unique_organization_names");
+    scratch = await createDbWithDuplicatesAllowed();
   }, 60_000);
   afterAll(() => scratch?.drop());
 

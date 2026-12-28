@@ -22,6 +22,10 @@ import { requireLevel } from "../middleware/rbac.js";
 import { dogs, dogMicrochips, dogRegistrations, dogOwnershipTransfers, contacts, organizations, dogHealthClearances, healthTestTypes, clubs } from "../db/schema.js";
 import { notFound, badRequest, forbidden, conflict } from "../lib/errors.js";
 import { isDogOwner } from "../lib/ownership.js";
+import { canManageDogGenetics, canViewDogGenetics } from "../lib/genetics/access.js";
+import { assertMayAssignOwner } from "../lib/genetics/ownership-change.js";
+import { logDnaEvent } from "../lib/audit.js";
+import { deleteDogDna } from "../lib/genetics/store.js";
 import { resolvePedigreeTree, findOrCreateHistoricalStub } from "../lib/pedigree.js";
 import { createLLMProvider, getModelConfig } from "../lib/llm/index.js";
 import { classifyRegDoc } from "../lib/extraction/reg-classifier.js";
@@ -574,7 +578,15 @@ dogRoutes.get("/:id", requireLevel(10), async (c) => {
     },
   });
 
-  return c.json({ dog, canManageClearances, pendingTransfer: pendingTransfer ?? null });
+  // Whether to offer the genetics tab. Says nothing about whether DNA is on file.
+  const canViewGenetics = auth ? canViewDogGenetics(auth, dog) : false;
+
+  return c.json({
+    dog,
+    canManageClearances,
+    canViewGenetics,
+    pendingTransfer: pendingTransfer ?? null,
+  });
 });
 
 /**
@@ -668,10 +680,10 @@ dogRoutes.patch("/:id", requireLevel(10), async (c) => {
     }
   }
 
-  await db
-    .update(dogs)
-    .set(updatePayload)
-    .where(eq(dogs.id, id));
+  await db.transaction(async (tx) => {
+    await assertMayAssignOwner(tx, auth, existing.id, data.owner_id);
+    await tx.update(dogs).set(updatePayload).where(eq(dogs.id, id));
+  });
 
   const updated = await db.query.dogs.findFirst({
     where: eq(dogs.id, id),
@@ -709,7 +721,23 @@ dogRoutes.delete("/:id", requireLevel(10), async (c) => {
     throw conflict("Only pending dogs can be deleted");
   }
 
-  await db.delete(dogs).where(eq(dogs.id, id));
+  await deleteDogDna(c.env, db, existing.id, async (tx, dog, hadDna) => {
+    // A submitter is not always someone who may remove the dog's DNA.
+    if (hadDna) {
+      if (!dog || !canManageDogGenetics(auth, dog)) {
+        throw conflict("This dog can't be deleted. Contact the club.");
+      }
+      // Its dog_id is cleared with the dog, so the id is kept in the changes.
+      await logDnaEvent(tx, {
+        clubId,
+        dogId: existing.id,
+        memberId: auth.member!.id,
+        action: "dna_delete",
+        changes: [{ field: "dog_id", old: existing.id, new: null }],
+      });
+    }
+    await tx.delete(dogs).where(eq(dogs.id, id));
+  });
 
   return c.json({ success: true });
 });

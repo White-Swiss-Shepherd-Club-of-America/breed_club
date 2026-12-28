@@ -15,7 +15,7 @@ Built for the [White Swiss Shepherd Club of America](https://whiteswissshepherd.
 | Auth | Clerk | Clerk |
 | Payments | Stripe | Stripe |
 
-**Monthly cost**: ~$0 on free tiers for clubs with < 200 members.
+**Monthly cost**: ~$0 on free tiers for clubs with < 200 members, except the genetics features (see [Genetic map](#genetic-map)).
 
 ## Features
 
@@ -361,6 +361,76 @@ The seed only adds what is missing. It keeps organizations, tests and scores as 
 club has them, and does not add a test again that the club renamed. So when a release
 improves the default scores, existing clubs do not get them: enter them in the test
 editor if you want them.
+
+## Genetic map
+
+**Cloudflare plan.** The genetics features need the Workers Paid plan (about $5 a month at the time of writing). The free plan allows 10 ms of CPU per request, and a DNA upload takes about 50 to 75 ms; parent checks can also exceed the limit. On the free plan uploads fail, and the app can only say the upload failed. The rest of the app is unaffected.
+
+A new club needs these before its first map:
+
+- Dogs approved, with their DNA uploaded on each dog's Genetics tab.
+- About 30 founders from varied lines, with few close relatives among them.
+- "View Genetics" granted on the Members page to anyone besides admins who
+  should see every dog's results.
+- Member level to open the map.
+
+The diversity map is built from a founding group of dogs whose DNA has been
+uploaded, written to one file, and loaded into the database. Both commands use
+`DATABASE_URL` and `CLUB_SLUG`, as `db:seed` does, and file paths are relative to
+where you run them. `DATABASE_URL` must be the live database, the one the dogs'
+DNA was uploaded to.
+
+Maps use the core markers, those every chip in use shares, so dogs tested on
+different chips can all be founders. `build-map` first brings any dog's core
+genotypes up to date.
+
+1. Ask for a founding group. Dogs that are close relatives of others are left
+   out. `--silent` keeps npm's own output out of the file.
+
+   ```bash
+   npm run --silent --workspace=@breed-club/api genetics:build-map -- --suggest-founders > founders.yaml
+   ```
+
+2. Review `founders.yaml`, one `- <dog id>  # name` line per founder, then build:
+
+   ```bash
+   npm run --workspace=@breed-club/api genetics:build-map -- \
+     --founders founders.yaml --label "2027 map" --version 2027-01 --out map.json
+   ```
+
+   - At least 30 founders are needed; `--preliminary` allows as few as 4. A map
+     from fewer than 50 is marked preliminary.
+   - `--previous old.json` turns the new map to line up with the last one, so
+     that dogs move as little as possible.
+   - `--originals <folder>` re-reads downloaded original files, named
+     `<dog id>.tped` or `<dog id>.zip`, and stops if one differs from what the
+     database holds.
+   - A median error above 0.25 means positions on the map are not very stable.
+   - Founders must be approved dogs.
+   - "Axis N is flat" means the founders show no steady pattern in that
+     direction, so the map shows little or no difference between dogs there.
+     With few lines among the founders this is expected of the third axis.
+   - "Founder <id> is shown much nearer the center than its DNA puts it" means
+     the map cannot show this dog fairly. It usually has few or no relatives
+     among the founders, and more dogs of its line may help. If most founders
+     are named, there are more lines than three axes can separate. The ID is the
+     one in the founders file; it is not written to the map file.
+
+3. Load it. The map becomes the active one and every dog is placed on it, all in
+   one transaction:
+
+   ```bash
+   npm run --workspace=@breed-club/api genetics:load-map -- map.json
+   ```
+
+   Loading the same file again changes nothing, but places any dog still waiting,
+   for example one uploaded with a set of markers the map had not seen.
+
+**Keep real data out of public repositories.** Never commit raw DNA files. A
+founders list holds dog names and IDs, and a map file built from real dogs is
+derived from their DNA: keep `map.json` and `founders.yaml` outside the public
+repository, in your deployment's private configuration. Both names are in
+`.gitignore`; keep them there.
 
 ## Deployment
 

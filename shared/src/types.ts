@@ -138,6 +138,7 @@ export interface Member {
   can_approve_clearances: boolean;
   can_manage_registry: boolean;
   can_approve_ads: boolean;
+  can_view_genetics: boolean;
   show_in_directory: boolean;
   verified_breeder: boolean;
   logo_url: string | null;

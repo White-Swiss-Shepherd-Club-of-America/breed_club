@@ -80,6 +80,7 @@ export const loadMember = createMiddleware<{
       can_approve_clearances: member.can_approve_clearances,
       can_manage_registry: member.can_manage_registry,
       can_approve_ads: member.can_approve_ads,
+      can_view_genetics: member.can_view_genetics,
     },
     memberId: member.id,
     contactId: member.contact_id,
@@ -95,6 +96,7 @@ export const loadMember = createMiddleware<{
       can_approve_clearances: member.can_approve_clearances,
       can_manage_registry: member.can_manage_registry,
       can_approve_ads: member.can_approve_ads,
+      can_view_genetics: member.can_view_genetics,
       skip_fees: member.skip_fees,
     },
   };

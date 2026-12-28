@@ -11,12 +11,15 @@
     "./validation": "./src/validation.ts",
     "./roles": "./src/roles.ts",
     "./registration-extraction": "./src/registration-extraction.ts",
+    "./genetics": "./src/genetics/index.ts",
     "./types.js": "./src/types.ts",
     "./validation.js": "./src/validation.ts",
     "./roles.js": "./src/roles.ts",
-    "./registration-extraction.js": "./src/registration-extraction.ts"
+    "./registration-extraction.js": "./src/registration-extraction.ts",
+    "./genetics.js": "./src/genetics/index.ts"
   },
   "dependencies": {
+    "fflate": "^0.8.4",
     "zod": "^3.24.0"
   }
 }

@@ -55,6 +55,17 @@ export async function closeTestDb(): Promise<void> {
   await db.$client.end({ timeout: 5 });
 }
 
+/**
+ * Holds off every other test file that commits DNA until the returned function is
+ * called. The core marker list is the smallest one on file in the whole database,
+ * so two such files running side by side would change each other's results.
+ */
+export async function lockDnaTables(): Promise<() => Promise<void>> {
+  const client = postgres(TEST_DATABASE_URL, { max: 1 });
+  await client`select pg_advisory_lock(hashtext('dna-tests'))`;
+  return () => client.end({ timeout: 5 });
+}
+
 /** Thrown at the end of every `withRollback` body to abort the transaction. */
 class RollbackSentinel extends Error {
   constructor() {

@@ -33,6 +33,12 @@ import {
   litterAds,
   litterAdEvents,
   socialPostLog,
+  geneticMarkerLists,
+  dogGenotypes,
+  geneticMaps,
+  geneticMapIndexes,
+  dogGeneticResults,
+  parentageChecks,
 } from "./schema.js";
 
 // ─── Club relations ─────────────────────────────────────────────────────────
@@ -57,6 +63,7 @@ export const clubsRelations = relations(clubs, ({ one, many }) => ({
   membershipTiers: many(membershipTiers),
   votingTiers: many(votingTiers),
   elections: many(elections),
+  geneticMaps: many(geneticMaps),
 }));
 
 // ─── Contact relations ──────────────────────────────────────────────────────
@@ -154,6 +161,13 @@ export const dogsRelations = relations(dogs, ({ one, many }) => ({
   healthClearances: many(dogHealthClearances),
   healthConditions: many(healthConditions),
   ownershipTransfers: many(dogOwnershipTransfers),
+  genotype: one(dogGenotypes, { fields: [dogs.id], references: [dogGenotypes.dog_id] }),
+  geneticResult: one(dogGeneticResults, {
+    fields: [dogs.id],
+    references: [dogGeneticResults.dog_id],
+  }),
+  parentChecks: many(parentageChecks, { relationName: "parentageDog" }),
+  offspringChecks: many(parentageChecks, { relationName: "parentageParent" }),
 }));
 
 // ─── Dog Ownership Transfer relations ───────────────────────────────────────
@@ -438,4 +452,66 @@ export const litterAdEventsRelations = relations(litterAdEvents, ({ one }) => ({
 export const socialPostLogRelations = relations(socialPostLog, ({ one }) => ({
   club: one(clubs, { fields: [socialPostLog.club_id], references: [clubs.id] }),
   ad: one(litterAds, { fields: [socialPostLog.ad_id], references: [litterAds.id] }),
+}));
+
+// ─── Genetics relations ────────────────────────────────────────────────────
+
+export const dogGenotypesRelations = relations(dogGenotypes, ({ one }) => ({
+  dog: one(dogs, { fields: [dogGenotypes.dog_id], references: [dogs.id] }),
+  markerList: one(geneticMarkerLists, {
+    fields: [dogGenotypes.marker_list_id],
+    references: [geneticMarkerLists.id],
+    relationName: "genotypeMarkerList",
+  }),
+  coreList: one(geneticMarkerLists, {
+    fields: [dogGenotypes.core_list_id],
+    references: [geneticMarkerLists.id],
+    relationName: "genotypeCoreList",
+  }),
+  uploader: one(members, {
+    fields: [dogGenotypes.uploaded_by],
+    references: [members.id],
+    relationName: "genotypeUploader",
+  }),
+  consenter: one(members, {
+    fields: [dogGenotypes.consented_by],
+    references: [members.id],
+    relationName: "genotypeConsenter",
+  }),
+}));
+
+export const geneticMapsRelations = relations(geneticMaps, ({ one, many }) => ({
+  club: one(clubs, { fields: [geneticMaps.club_id], references: [clubs.id] }),
+  indexes: many(geneticMapIndexes),
+}));
+
+export const geneticMapIndexesRelations = relations(geneticMapIndexes, ({ one }) => ({
+  map: one(geneticMaps, { fields: [geneticMapIndexes.map_id], references: [geneticMaps.id] }),
+  markerList: one(geneticMarkerLists, {
+    fields: [geneticMapIndexes.marker_list_id],
+    references: [geneticMarkerLists.id],
+  }),
+}));
+
+export const dogGeneticResultsRelations = relations(dogGeneticResults, ({ one }) => ({
+  dog: one(dogs, { fields: [dogGeneticResults.dog_id], references: [dogs.id] }),
+  map: one(geneticMaps, { fields: [dogGeneticResults.map_id], references: [geneticMaps.id] }),
+}));
+
+export const parentageChecksRelations = relations(parentageChecks, ({ one }) => ({
+  dog: one(dogs, {
+    fields: [parentageChecks.dog_id],
+    references: [dogs.id],
+    relationName: "parentageDog",
+  }),
+  parent: one(dogs, {
+    fields: [parentageChecks.parent_id],
+    references: [dogs.id],
+    relationName: "parentageParent",
+  }),
+  reviewer: one(members, {
+    fields: [parentageChecks.reviewed_by],
+    references: [members.id],
+    relationName: "parentageReviewer",
+  }),
 }));

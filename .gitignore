@@ -33,3 +33,7 @@ drizzle/meta/
 # Local dev
 docker-compose.override.yml
 .dev.vars*
+
+# Genetic map files: derived from real dogs, never for a public repository
+map.json
+founders.yaml

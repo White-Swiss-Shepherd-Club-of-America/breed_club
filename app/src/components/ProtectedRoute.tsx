@@ -12,7 +12,7 @@ interface ProtectedRouteProps {
   /** Minimum tier level required. Defaults to requiring any auth. */
   minLevel?: number;
   /** Required permission flag. */
-  flag?: "is_breeder" | "can_approve_members" | "can_approve_clearances" | "can_manage_registry" | "can_approve_ads";
+  flag?: "is_breeder" | "can_approve_members" | "can_approve_clearances" | "can_manage_registry" | "can_approve_ads" | "can_view_genetics";
 }
 
 export function ProtectedRoute({ children, minLevel, flag }: ProtectedRouteProps) {

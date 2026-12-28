@@ -46,6 +46,7 @@ export interface PermissionFlags {
   can_approve_clearances: boolean;
   can_manage_registry: boolean;
   can_approve_ads: boolean;
+  can_view_genetics: boolean;
 }
 
 /** Full authorization context for a request */
@@ -70,6 +71,7 @@ export interface AuthContext {
     can_approve_clearances: boolean;
     can_manage_registry: boolean;
     can_approve_ads: boolean;
+    can_view_genetics: boolean;
     skip_fees: boolean;
   };
 }
@@ -125,6 +127,9 @@ export const PERMISSIONS = {
   "ads:read_own": { minLevel: 20 },
   "ads:approve": { minLevel: 20, flag: "can_approve_ads" as const },
   "ads:manage_social": { minLevel: SYSTEM_LEVELS.ADMIN },
+
+  // Genetics: seeing other members' dogs by name
+  "genetics:view_all": { minLevel: 20, flag: "can_view_genetics" as const },
 
   // Admin
   "settings:manage": { minLevel: SYSTEM_LEVELS.ADMIN },
