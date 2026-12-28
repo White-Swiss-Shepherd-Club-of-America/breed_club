@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import {
   dogHealthClearances,
@@ -9,6 +9,7 @@ import {
   healthTestTypeOrgs,
   healthTestTypes,
   organizations,
+  type HealthRating,
 } from "../db/schema.js";
 import * as relations from "../db/relations.js";
 import * as schema from "../db/schema.js";
@@ -96,6 +97,10 @@ async function clubWithDogs(tx: TestTx, clubId: string, { versions }: { versions
     );
   };
   await dog("untested", []);
+  await dog("awaiting approval", [[hips, "2025-05-01", { status: "pending" }]]);
+  await dog("with only a preliminary result", [[hips, "2025-05-01", { is_preliminary: true }]]);
+  // The first version asks for hips alone.
+  await dog("tested only outside its version", [[eyes, "2024-05-01"]]);
   await dog("tested before every version", [[hips, "2023-05-01"]]);
   await dog("tested under the first", [[hips, "2024-05-01"], [eyes, "2024-05-01"]]);
   await dog("tested under the second", [[hips, "2024-05-01"], [eyes, "2025-08-01"]]);
@@ -131,6 +136,60 @@ describe.skipIf(!hasDb)("rating every dog of a club", () => {
       expect(await ratings(tx, clubAId)).toEqual(expected);
       expect(new Set(expected.map(([, rating]) => JSON.stringify(rating))).size).toBeGreaterThan(3);
       expect((await tx.select().from(dogs).where(eq(dogs.id, other.id)))[0].health_rating).toBeNull();
+    });
+  });
+
+  it.each([
+    { versions: true, unrated: ["awaiting approval", "tested only outside its version", "untested", "with only a preliminary result"] },
+    { versions: false, unrated: ["awaiting approval", "untested", "with only a preliminary result"] },
+  ])("leaves dogs without a result that counts unrated (versions: $versions)", async ({ versions, unrated }) => {
+    await withRollback(async (tx) => {
+      const { clubAId } = await withClub(tx);
+      await clubWithDogs(tx, clubAId, { versions });
+      // In SQL, because a stored JSON null also reads as null but is not unrated to a query.
+      const unratedDogs = async () => {
+        const rows = await tx
+          .select()
+          .from(dogs)
+          .where(and(eq(dogs.club_id, clubAId), isNull(dogs.health_rating)))
+          .orderBy(dogs.registered_name);
+        return rows.map((d) => d.registered_name);
+      };
+      // What earlier releases gave them.
+      const failed: HealthRating = {
+        color: "red",
+        score: 0,
+        saturation: 0,
+        computed_at: "2025-01-01T00:00:00.000Z",
+        required_complete: false,
+        auto_dq: false,
+        category_scores: {},
+        cert_version_id: null,
+        cert_version_name: null,
+      };
+      const reset = () => tx.update(dogs).set({ health_rating: failed }).where(eq(dogs.club_id, clubAId));
+
+      await reset();
+      await recomputeAllClubRatings(tx, clubAId);
+      expect(await unratedDogs()).toEqual(unrated);
+
+      await reset();
+      for (const dog of await tx.select().from(dogs).where(eq(dogs.club_id, clubAId))) {
+        const rating = await recomputeHealthRating(tx, dog.id);
+        expect(rating === null, dog.registered_name).toBe(unrated.includes(dog.registered_name));
+      }
+      expect(await unratedDogs()).toEqual(unrated);
+    });
+  });
+
+  it("leaves a dog tested only for a retired test unrated", async () => {
+    await withRollback(async (tx) => {
+      const { clubAId } = await withClub(tx);
+      await clubWithDogs(tx, clubAId, { versions: false });
+      await tx.update(healthTestTypes).set({ is_active: false }).where(eq(healthTestTypes.short_name, "vision"));
+      const [dog] = await tx.select().from(dogs).where(eq(dogs.registered_name, "tested only outside its version"));
+
+      expect(await recomputeHealthRating(tx, dog.id)).toBeNull();
     });
   });
 

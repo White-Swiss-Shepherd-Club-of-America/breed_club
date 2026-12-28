@@ -238,6 +238,20 @@ describe.skipIf(!hasDb)("scores of links that are merged", () => {
     });
   });
 
+  it("leaves a dog without a result that counts unrated", async () => {
+    await rolledBack(async (tx) => {
+      const { hips, dogTested, rating } = await hipsWithCopies(tx, [edited(65), CURRENT]);
+      await tx.update(healthTestTypes).set({ is_active: false }).where(eq(healthTestTypes.id, hips.id));
+      const dog = await dogTested("Dog One", 1, "Moderate");
+
+      const report = await mergeDuplicateOrganizations(tx, { apply: true });
+
+      expect(report.problems).toEqual([]);
+      expect(report.ratingChanges).toEqual([]);
+      expect(await rating(dog)).toBeNull();
+    });
+  });
+
   it("lists tests that look like the same one, without merging them", async () => {
     await rolledBack(async (tx) => {
       const { clubId, hips, dogTested } = await hipsWithCopies(tx, [CURRENT, CURRENT], { short_name: "HD" });

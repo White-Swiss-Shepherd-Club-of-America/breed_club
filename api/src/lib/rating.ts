@@ -116,6 +116,9 @@ export interface CertVersionInfo {
 /**
  * Pure computation of health rating from inputs.
  * No database access — fully testable.
+ *
+ * Null (not rated) when no approved clearance is for one of the test types:
+ * nothing is known about the dog, which is not the same as a failing result.
  */
 export function computeHealthRating(
   clearances: ClearanceInput[],
@@ -123,14 +126,15 @@ export function computeHealthRating(
   orgThresholds: Map<string, RatingThresholds | null>, // key: `${testTypeId}:${orgId}`
   config: RatingConfig,
   certVersion?: CertVersionInfo | null
-): HealthRating {
+): HealthRating | null {
   const now = new Date().toISOString();
-
-  // Filter to approved clearances only
-  const approved = clearances.filter((c) => c.status === "approved");
 
   // Build test type lookup
   const testTypeMap = new Map(testTypes.map((tt) => [tt.id, tt]));
+
+  // Filter to approved clearances for the test types in scope
+  const approved = clearances.filter((c) => c.status === "approved" && testTypeMap.has(c.health_test_type_id));
+  if (approved.length === 0) return null;
 
   // Determine which test types have been tested (with approved clearances)
   const testedTestTypeIds = new Set(approved.map((c) => c.health_test_type_id));
@@ -138,21 +142,6 @@ export function computeHealthRating(
   // Check required completeness
   const requiredTypes = testTypes.filter((tt) => tt.is_required);
   const requiredComplete = requiredTypes.every((tt) => testedTestTypeIds.has(tt.id));
-
-  // No approved clearances at all
-  if (approved.length === 0) {
-    return {
-      color: "red",
-      score: 0,
-      saturation: 0,
-      computed_at: now,
-      required_complete: requiredComplete,
-      auto_dq: false,
-      category_scores: {},
-      cert_version_id: certVersion?.id ?? null,
-      cert_version_name: certVersion?.name ?? null,
-    };
-  }
 
   // Per-clearance: compute rating level via thresholds
   let hasAutoDq = false;
@@ -464,8 +453,8 @@ export async function loadRatingInputs(db: Database, dogId: string): Promise<Rat
   return ratingInputs(await loadClubRules(db, dog.club_id), dog.date_of_death, clearances);
 }
 
-/** Compute a rating from loaded inputs. No database access. */
-export function rateInputs({ clearances, links, testTypes, config, certVersion }: RatingInputs): HealthRating {
+/** Compute a rating from loaded inputs, or null if nothing counts toward one. No database access. */
+export function rateInputs({ clearances, links, testTypes, config, certVersion }: RatingInputs): HealthRating | null {
   const orgThresholds = new Map<string, RatingThresholds | null>();
   const orgSchemas = new Map<string, unknown>();
   for (const link of links) {
@@ -496,6 +485,7 @@ export function rateInputs({ clearances, links, testTypes, config, certVersion }
 
 /**
  * Fetch all necessary data, compute health rating, and update the dog record.
+ * Returns null for a dog left unrated, or that does not exist.
  */
 export async function recomputeHealthRating(
   db: Database,

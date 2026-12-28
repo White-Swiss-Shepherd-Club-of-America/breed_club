@@ -277,16 +277,16 @@ async function findRatingChanges(tx: Db, copyLinks: CopyLink[], kept: KeptLink[]
   const compare = async ([dogId, name]: [string, string]): Promise<RatingChange[]> => {
     const inputs = await loadRatingInputs(tx, dogId);
     if (!inputs) return [];
-    const ratings = {
-      before: rateInputs(inputs),
-      after: rateInputs({
-        ...inputs,
-        clearances: inputs.clearances.map((c) => ({ ...c, organization_id: keeperOf(c.organization_id) })),
-        links: [...inputs.links.filter((l) => !merged.has(l.organization_id)), ...keptLinks],
-      }),
-    };
-    const same = isDeepStrictEqual(ratings.before, { ...ratings.after, computed_at: ratings.before.computed_at });
-    return same ? [] : [{ dogId, name, ...ratings }];
+    const ratedBefore = rateInputs(inputs);
+    const ratedAfter = rateInputs({
+      ...inputs,
+      clearances: inputs.clearances.map((c) => ({ ...c, organization_id: keeperOf(c.organization_id) })),
+      links: [...inputs.links.filter((l) => !merged.has(l.organization_id)), ...keptLinks],
+    });
+    // Merging does not change which clearances count, so a dog not rated before is not rated after.
+    if (!ratedBefore || !ratedAfter) return [];
+    const same = isDeepStrictEqual(ratedBefore, { ...ratedAfter, computed_at: ratedBefore.computed_at });
+    return same ? [] : [{ dogId, name, before: ratedBefore, after: ratedAfter }];
   };
   // Sent together over the one connection, as writes are locked out meanwhile.
   return (await Promise.all([...affected].map(compare))).flat();
