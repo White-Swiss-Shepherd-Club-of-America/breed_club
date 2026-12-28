@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import app from "../index.js";
 import {
   clubs,
@@ -222,11 +222,22 @@ describe.skipIf(!hasDb)("work after the response", () => {
           is_required: true,
         })
       ).toMatchObject({ required_complete: false });
+      await db.delete(healthTestTypes).where(and(eq(healthTestTypes.club_id, clubId), eq(healthTestTypes.name, "Eyes")));
     });
 
     it("saves every dog's rating when a test is deactivated", async () => {
-      expect(await ratingAfter("DELETE", `/${testTypeId}`)).toMatchObject({ saturation: 0 });
-      await db.update(healthTestTypes).set({ is_active: true }).where(eq(healthTestTypes.id, testTypeId));
+      const [missing] = await db
+        .insert(healthTestTypes)
+        .values({
+          club_id: clubId,
+          name: "Spine",
+          short_name: "Spine",
+          category: "spine",
+          is_required: true,
+          result_options: ["Pass"],
+        })
+        .returning();
+      expect(await ratingAfter("DELETE", `/${missing.id}`)).toMatchObject({ required_complete: true });
     });
   });
 
