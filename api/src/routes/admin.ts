@@ -766,6 +766,9 @@ adminRoutes.post("/health-test-types", requirePermission("test_types:manage"), a
     }
   }
 
+  // A new test counts toward how complete each dog's testing is
+  scheduleBackground(c, recomputeAllClubRatings(db, clubId), "recomputeAllClubRatings");
+
   return c.json({ health_test_type: testType }, 201);
 });
 
@@ -833,6 +836,9 @@ adminRoutes.patch("/health-test-types/:id", requirePermission("test_types:manage
     with: { orgLinks: { with: { organization: true } } },
   });
 
+  // Thresholds, category and the required flag all feed into ratings
+  scheduleBackground(c, recomputeAllClubRatings(db, clubId), "recomputeAllClubRatings");
+
   return c.json({
     health_test_type: updated
       ? {
@@ -864,6 +870,10 @@ adminRoutes.delete("/health-test-types/:id", requirePermission("test_types:manag
   if (!testType) throw notFound("Health test type");
 
   await db.update(healthTestTypes).set({ is_active: false }).where(eq(healthTestTypes.id, id));
+
+  // Inactive tests no longer count toward ratings
+  scheduleBackground(c, recomputeAllClubRatings(db, clubId), "recomputeAllClubRatings");
+
   return c.json({ message: "Health test type deactivated" });
 });
 
